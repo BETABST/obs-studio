@@ -7,6 +7,8 @@ struct mac_iosurface_copy {
     gs_texture_t *texture;
     gs_texrender_t *gl_target;
     enum gs_color_format gl_format;
+    IOSurfaceRef in_flight_surface;
+    void *in_flight_fence;
     gs_texture_t *metal_barrier_texture;
     gs_stagesurf_t *metal_barrier;
 };

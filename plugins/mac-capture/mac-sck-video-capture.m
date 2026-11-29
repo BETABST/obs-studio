@@ -116,9 +116,21 @@ static ScreenCaptureFramePacing screen_frame_pacing(obs_data_t *settings)
                                                                                    : ScreenCaptureHighRefresh;
 }
 
+static int32_t display_mode_refresh_rate(CGDirectDisplayID display)
+{
+    if (!display)
+        return 0;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (!mode)
+        return 0;
+    double hz = CGDisplayModeGetRefreshRate(mode);
+    CGDisplayModeRelease(mode);
+    return (isfinite(hz) && hz > 0.0 && hz <= (double) INT32_MAX) ? (int32_t) lround(hz) : 0;
+}
+
 static int32_t screen_refresh_rate(CGDirectDisplayID target)
 {
-    int32_t rate = 0;
+    int32_t rate = display_mode_refresh_rate(target);
     for (NSScreen *screen in NSScreen.screens) {
         CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
         if (target && display != target)
@@ -126,6 +138,14 @@ static int32_t screen_refresh_rate(CGDirectDisplayID target)
         NSInteger maximum = screen.maximumFramesPerSecond;
         if (maximum > rate && maximum <= INT32_MAX)
             rate = (int32_t) maximum;
+        int32_t cg_rate = display_mode_refresh_rate(display);
+        if (cg_rate > rate)
+            rate = cg_rate;
+    }
+    if (rate <= 60) {
+        int32_t main_rate = display_mode_refresh_rate(CGMainDisplayID());
+        if (main_rate > rate)
+            rate = main_rate;
     }
     return rate > 0 ? rate : 60;
 }
@@ -230,9 +250,22 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
     void (^set_display_mode)(struct screen_capture *, SCDisplay *) =
         ^void(struct screen_capture *capture_data, SCDisplay *target_display) {
             CGDisplayModeRef display_mode = CGDisplayCopyDisplayMode(target_display.displayID);
-            [capture_data->stream_properties setWidth:CGDisplayModeGetPixelWidth(display_mode)];
-            [capture_data->stream_properties setHeight:CGDisplayModeGetPixelHeight(display_mode)];
+            size_t width = CGDisplayModeGetPixelWidth(display_mode);
+            size_t height = CGDisplayModeGetPixelHeight(display_mode);
             CGDisplayModeRelease(display_mode);
+            struct obs_video_info ovi = {0};
+            if (width > 0 && height > 0 && obs_get_video_info(&ovi) && ovi.base_width > 0 && ovi.base_height > 0) {
+                double max_edge = fmax(2560.0, fmax((double) ovi.base_width, (double) ovi.base_height));
+                double cur_edge = fmax((double) width, (double) height);
+                if (cur_edge > max_edge) {
+                    double ratio = max_edge / cur_edge;
+                    width = (size_t) fmax(1.0, round((double) width * ratio));
+                    height = (size_t) fmax(1.0, round((double) height * ratio));
+                }
+            }
+            capture_data->frame.size = CGSizeMake((CGFloat) width, (CGFloat) height);
+            [capture_data->stream_properties setWidth:width];
+            [capture_data->stream_properties setHeight:height];
         };
 
     switch (sc->capture_type) {
@@ -501,8 +534,10 @@ API_AVAILABLE(macos(12.5)) static void *sck_video_capture_create(obs_data_t *set
 
     sc->application_id = [[NSString alloc] initWithUTF8String:obs_data_get_string(settings, "application")];
 
-    if (!init_screen_stream(sc))
-        goto fail;
+    if (obs_source_showing(sc->source)) {
+        if (!init_screen_stream(sc))
+            goto fail;
+    }
 
     return sc;
 
@@ -770,9 +805,38 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_update(void *data, obs_
     sc->show_empty_names = show_empty_names;
     sc->show_hidden_windows = show_hidden_windows;
     screen_capture_build_content_list(sc, capture_type == ScreenCaptureDisplayStream);
-    if (!init_screen_stream(sc))
-        os_atomic_set_bool(&sc->capture_failed, true);
+    if (obs_source_showing(sc->source)) {
+        if (!init_screen_stream(sc))
+            os_atomic_set_bool(&sc->capture_failed, true);
+    }
 
+    obs_leave_graphics();
+}
+
+API_AVAILABLE(macos(12.5)) static void sck_video_capture_show(void *data)
+{
+    struct screen_capture *sc = data;
+    if (!sc)
+        return;
+
+    obs_enter_graphics();
+    if (!sc->disp) {
+        screen_capture_build_content_list(sc, sc->capture_type == ScreenCaptureDisplayStream);
+        if (!init_screen_stream(sc))
+            os_atomic_set_bool(&sc->capture_failed, true);
+    }
+    obs_leave_graphics();
+}
+
+API_AVAILABLE(macos(12.5)) static void sck_video_capture_hide(void *data)
+{
+    struct screen_capture *sc = data;
+    if (!sc)
+        return;
+
+    obs_enter_graphics();
+    if (sc->disp || sc->audio_disp || sc->keepalive_pid > 0)
+        destroy_screen_stream(sc);
     obs_leave_graphics();
 }
 
@@ -1053,6 +1117,8 @@ struct obs_source_info sck_video_capture_info = {
                     OBS_SOURCE_AUDIO,
     .video_tick = sck_video_capture_tick,
     .video_render = sck_video_capture_render,
+    .show = sck_video_capture_show,
+    .hide = sck_video_capture_hide,
 
     .get_width = sck_video_capture_getwidth,
     .get_height = sck_video_capture_getheight,

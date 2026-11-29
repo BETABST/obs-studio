@@ -12,8 +12,24 @@ void mac_iosurface_release(IOSurfaceRef surface)
     }
 }
 
+static void release_in_flight_gl_surface(struct mac_iosurface_copy *copy, bool wait_for_gpu)
+{
+    if (copy->in_flight_fence) {
+        GLsync fence = (GLsync) copy->in_flight_fence;
+        if (wait_for_gpu)
+            glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
+        glDeleteSync(fence);
+        copy->in_flight_fence = NULL;
+    }
+    if (copy->in_flight_surface) {
+        mac_iosurface_release(copy->in_flight_surface);
+        copy->in_flight_surface = NULL;
+    }
+}
+
 void mac_iosurface_copy_destroy(struct mac_iosurface_copy *copy)
 {
+    release_in_flight_gl_surface(copy, true);
     if (copy->gl_target)
         gs_texrender_destroy(copy->gl_target);
     else
@@ -23,9 +39,10 @@ void mac_iosurface_copy_destroy(struct mac_iosurface_copy *copy)
     *copy = (struct mac_iosurface_copy) {0};
 }
 
-static void copy_rectangle(struct mac_iosurface_copy *copy, gs_texture_t *source, uint32_t width, uint32_t height,
+static bool copy_rectangle(struct mac_iosurface_copy *copy, gs_texture_t *source, uint32_t width, uint32_t height,
                            enum gs_color_format format)
 {
+    release_in_flight_gl_surface(copy, false);
     if (copy->gl_format != format) {
         gs_texrender_destroy(copy->gl_target);
         copy->gl_target = NULL;
@@ -37,7 +54,7 @@ static void copy_rectangle(struct mac_iosurface_copy *copy, gs_texture_t *source
     gs_texrender_reset(copy->gl_target);
     if (!gs_texrender_begin(copy->gl_target, width, height)) {
         copy->texture = gs_texrender_get_texture(copy->gl_target);
-        return;
+        return false;
     }
 
     bool srgb = gs_framebuffer_srgb_enabled();
@@ -53,9 +70,16 @@ static void copy_rectangle(struct mac_iosurface_copy *copy, gs_texture_t *source
     gs_enable_framebuffer_srgb(srgb);
     gs_texrender_end(copy->gl_target);
 
-    // glFlush only submits. The capture producer can reuse the surface as soon as we drop its use count.
+    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (fence) {
+        glFlush();
+        copy->in_flight_fence = fence;
+        copy->texture = gs_texrender_get_texture(copy->gl_target);
+        return true;
+    }
     glFinish();
     copy->texture = gs_texrender_get_texture(copy->gl_target);
+    return false;
 }
 
 static void copy_metal(struct mac_iosurface_copy *copy, gs_texture_t *source, uint32_t width, uint32_t height,
@@ -106,18 +130,22 @@ gs_texture_t *mac_iosurface_copy_take(struct mac_iosurface_copy *copy, IOSurface
     if (!surface)
         return copy->texture;
 
+    bool deferred_release = false;
     gs_texture_t *bridge = gs_texture_create_from_iosurface(surface);
     if (bridge) {
         uint32_t width = gs_texture_get_width(bridge);
         uint32_t height = gs_texture_get_height(bridge);
         if (width && height) {
             if (gs_texture_is_rect(bridge))
-                copy_rectangle(copy, bridge, width, height, rectangle_copy_format(surface));
+                deferred_release = copy_rectangle(copy, bridge, width, height, rectangle_copy_format(surface));
             else
                 copy_metal(copy, bridge, width, height, gs_texture_get_color_format(bridge));
         }
         gs_texture_destroy(bridge);
     }
-    mac_iosurface_release(surface);
+    if (deferred_release)
+        copy->in_flight_surface = surface;
+    else
+        mac_iosurface_release(surface);
     return copy->texture;
 }
