@@ -11,8 +11,8 @@
 #include <util/apple/cfstring-utils.h>
 
 #include "audio-device-enum.h"
+#include "mac-ca-tap.h"
 
-#define PROPERTY_DEFAULT_DEVICE kAudioHardwarePropertyDefaultInputDevice
 #define PROPERTY_FORMATS kAudioStreamPropertyAvailablePhysicalFormats
 
 #define SCOPE_OUTPUT kAudioUnitScope_Output
@@ -35,6 +35,8 @@ struct coreaudio_data {
 	char *device_uid;
 	AudioUnit unit;
 	AudioDeviceID device_id;
+	struct mac_ca_tap tap;
+	bool fixed_tap;
 	AudioBufferList *buf_list;
 	bool au_initialized;
 	bool active;
@@ -79,47 +81,33 @@ static bool get_default_output_device(struct coreaudio_data *ca)
 static bool find_device_id_by_uid(struct coreaudio_data *ca)
 {
 	UInt32 size = sizeof(AudioDeviceID);
-	CFStringRef cf_uid = NULL;
-	CFStringRef qual = NULL;
-	UInt32 qual_size = 0;
-	OSStatus stat;
-	bool success;
-
-	AudioObjectPropertyAddress addr = {.mScope = kAudioObjectPropertyScopeGlobal,
-					   .mElement = kAudioObjectPropertyElementMain};
-
-	if (!ca->device_uid)
-		ca->device_uid = bstrdup("default");
-
-	ca->default_device = false;
 	ca->no_devices = false;
+	ca->device_id = kAudioObjectUnknown;
+	ca->default_device = astrcmpi(ca->device_uid, "default") == 0;
 
-	/* have to do this because mac output devices don't actually exist */
-	if (astrcmpi(ca->device_uid, "default") == 0) {
-		if (ca->input) {
-			ca->default_device = true;
-		} else {
-			if (!get_default_output_device(ca)) {
-				ca->no_devices = true;
-				return false;
-			}
+	if (ca->default_device && !ca->input && !mac_ca_tap_supported()) {
+		ca->default_device = false;
+		if (!get_default_output_device(ca)) {
+			ca->no_devices = true;
+			return false;
 		}
 	}
 
-	cf_uid = CFStringCreateWithCString(NULL, ca->device_uid, kCFStringEncodingUTF8);
-
 	if (ca->default_device) {
-		addr.mSelector = kAudioHardwarePropertyDefaultInputDevice;
-		stat = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, qual_size, &qual, &size,
-						  &ca->device_id);
-		success = (stat == noErr);
-	} else {
-		success = coreaudio_get_device_id(cf_uid, &ca->device_id);
+		AudioObjectPropertyAddress address = {
+			ca->input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
+			kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+		};
+		return AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size,
+						  &ca->device_id) == noErr &&
+		       ca->device_id != kAudioObjectUnknown;
 	}
 
-	if (cf_uid)
-		CFRelease(cf_uid);
-
+	CFStringRef uid = CFStringCreateWithCString(NULL, ca->device_uid, kCFStringEncodingUTF8);
+	if (!uid)
+		return false;
+	bool success = coreaudio_get_device_id(uid, &ca->device_id);
+	CFRelease(uid);
 	return success;
 }
 
@@ -421,7 +409,7 @@ static OSStatus input_callback(void *data, AudioUnitRenderActionFlags *action_fl
 {
 	struct coreaudio_data *ca = data;
 	OSStatus stat;
-	struct obs_source_audio audio;
+	struct obs_source_audio audio = {0};
 
 	stat = AudioUnitRender(ca->unit, action_flags, ts_data, bus_num, frames, ca->buf_list);
 	if (!ca_success(stat, ca, "input_callback", "audio retrieval"))
@@ -489,7 +477,8 @@ static OSStatus notification_callback(AudioObjectID id, UInt32 num_addresses,
 	coreaudio_stop(ca);
 	coreaudio_uninit(ca);
 
-	if (addresses[0].mSelector == PROPERTY_DEFAULT_DEVICE)
+	if (addresses[0].mSelector == kAudioHardwarePropertyDefaultInputDevice ||
+	    addresses[0].mSelector == kAudioHardwarePropertyDefaultOutputDevice)
 		ca->retry_time = 300;
 	else
 		ca->retry_time = 2000;
@@ -519,21 +508,24 @@ static bool coreaudio_init_hooks(struct coreaudio_data *ca)
 	OSStatus stat;
 	AURenderCallbackStruct callback_info = {.inputProc = input_callback, .inputProcRefCon = ca};
 
-	stat = add_listener(ca, kAudioDevicePropertyDeviceIsAlive);
-	if (!ca_success(stat, ca, "coreaudio_init_hooks", "set disconnect callback"))
-		return false;
-
-	stat = add_listener(ca, PROPERTY_FORMATS);
-	if (!ca_success(stat, ca, "coreaudio_init_hooks", "set format change callback"))
-		return false;
-
-	if (ca->default_device) {
-		AudioObjectPropertyAddress addr = {PROPERTY_DEFAULT_DEVICE, kAudioObjectPropertyScopeGlobal,
-						   kAudioObjectPropertyElementMain};
-
-		stat = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr, notification_callback, ca);
-		if (!ca_success(stat, ca, "coreaudio_init_hooks", "set device change callback"))
+	if (!ca->fixed_tap) {
+		stat = add_listener(ca, kAudioDevicePropertyDeviceIsAlive);
+		if (!ca_success(stat, ca, "coreaudio_init_hooks", "set disconnect callback"))
 			return false;
+
+		stat = add_listener(ca, PROPERTY_FORMATS);
+		if (!ca_success(stat, ca, "coreaudio_init_hooks", "set format change callback"))
+			return false;
+
+		if (ca->default_device) {
+			AudioObjectPropertyAddress addr = {ca->input ? kAudioHardwarePropertyDefaultInputDevice :
+								      kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal,
+							   kAudioObjectPropertyElementMain};
+
+			stat = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr, notification_callback, ca);
+			if (!ca_success(stat, ca, "coreaudio_init_hooks", "set device change callback"))
+				return false;
+		}
 	}
 
 	stat = set_property(ca->unit, kAudioOutputUnitProperty_SetInputCallback, SCOPE_GLOBAL, 0, &callback_info,
@@ -548,17 +540,20 @@ static void coreaudio_remove_hooks(struct coreaudio_data *ca)
 {
 	AURenderCallbackStruct callback_info = {.inputProc = NULL, .inputProcRefCon = NULL};
 
-	AudioObjectPropertyAddress addr = {kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
-					   kAudioObjectPropertyElementMain};
+	if (!ca->fixed_tap) {
+		AudioObjectPropertyAddress addr = {kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
+						   kAudioObjectPropertyElementMain};
 
-	AudioObjectRemovePropertyListener(ca->device_id, &addr, notification_callback, ca);
+		AudioObjectRemovePropertyListener(ca->device_id, &addr, notification_callback, ca);
 
-	addr.mSelector = PROPERTY_FORMATS;
-	AudioObjectRemovePropertyListener(ca->device_id, &addr, notification_callback, ca);
+		addr.mSelector = PROPERTY_FORMATS;
+		AudioObjectRemovePropertyListener(ca->device_id, &addr, notification_callback, ca);
 
-	if (ca->default_device) {
-		addr.mSelector = PROPERTY_DEFAULT_DEVICE;
-		AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr, notification_callback, ca);
+		if (ca->default_device) {
+			addr.mSelector = ca->input ? kAudioHardwarePropertyDefaultInputDevice :
+						       kAudioHardwarePropertyDefaultOutputDevice;
+			AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr, notification_callback, ca);
+		}
 	}
 
 	set_property(ca->unit, kAudioOutputUnitProperty_SetInputCallback, SCOPE_GLOBAL, 0, &callback_info,
@@ -584,6 +579,8 @@ static bool coreaudio_get_device_name(struct coreaudio_data *ca)
 	}
 
 	name = cfstr_copy_cstr(cf_name, kCFStringEncodingUTF8);
+	if (cf_name)
+		CFRelease(cf_name);
 	if (!name) {
 		blog(LOG_WARNING, "[coreaudio_get_device_name] failed to "
 				  "convert name to cstr for some reason");
@@ -592,9 +589,6 @@ static bool coreaudio_get_device_name(struct coreaudio_data *ca)
 
 	bfree(ca->device_name);
 	ca->device_name = name;
-
-	if (cf_name)
-		CFRelease(cf_name);
 
 	return true;
 }
@@ -607,7 +601,8 @@ static bool coreaudio_start(struct coreaudio_data *ca)
 		return true;
 
 	stat = AudioOutputUnitStart(ca->unit);
-	return ca_success(stat, ca, "coreaudio_start", "start audio");
+	ca->active = ca_success(stat, ca, "coreaudio_start", "start audio");
+	return ca->active;
 }
 
 static void coreaudio_stop(struct coreaudio_data *ca)
@@ -626,7 +621,8 @@ static void coreaudio_stop(struct coreaudio_data *ca)
 static bool coreaudio_init_unit(struct coreaudio_data *ca)
 {
 	AudioComponentDescription desc = {.componentType = kAudioUnitType_Output,
-					  .componentSubType = kAudioUnitSubType_HALOutput};
+					  .componentSubType = kAudioUnitSubType_HALOutput,
+					  .componentManufacturer = kAudioUnitManufacturer_Apple};
 
 	AudioComponent component = AudioComponentFindNext(NULL, &desc);
 	if (!component) {
@@ -642,19 +638,12 @@ static bool coreaudio_init_unit(struct coreaudio_data *ca)
 	return true;
 }
 
-static bool coreaudio_init(struct coreaudio_data *ca)
+static bool coreaudio_init_device(struct coreaudio_data *ca)
 {
 	OSStatus stat;
 
-	if (ca->au_initialized)
-		return true;
-
-	if (!find_device_id_by_uid(ca))
-		return false;
-	if (!coreaudio_get_device_name(ca))
-		return false;
 	if (!coreaudio_init_unit(ca))
-		return false;
+		goto fail;
 
 	stat = enable_io(ca, IO_TYPE_INPUT, true);
 	if (!ca_success(stat, ca, "coreaudio_init", "enable input io"))
@@ -691,6 +680,27 @@ fail:
 	return false;
 }
 
+static bool coreaudio_init(struct coreaudio_data *ca)
+{
+	if (ca->au_initialized)
+		return true;
+	if (!find_device_id_by_uid(ca) || !coreaudio_get_device_name(ca))
+		return false;
+
+	bool has_input = coreaudio_device_has_streams(ca->device_id, kAudioDevicePropertyScopeInput);
+	bool is_output = coreaudio_device_has_streams(ca->device_id, kAudioDevicePropertyScopeOutput);
+	bool use_tap = !ca->input && mac_ca_tap_supported() &&
+		       (!has_input || (is_output && !coreaudio_uid_is_loopback(ca->device_uid)));
+	if (use_tap) {
+		if (!mac_ca_tap_create_desktop(&ca->tap, ca->default_device ? NULL : ca->device_uid)) {
+			ca->no_devices = !mac_ca_tap_host_has_usage_description();
+			return false;
+		}
+		ca->device_id = ca->tap.device;
+	}
+	return coreaudio_init_device(ca);
+}
+
 static void coreaudio_try_init(struct coreaudio_data *ca)
 {
 	if (!coreaudio_init(ca)) {
@@ -710,9 +720,6 @@ static void coreaudio_try_init(struct coreaudio_data *ca)
 
 static void coreaudio_uninit(struct coreaudio_data *ca)
 {
-	if (!ca->au_initialized)
-		return;
-
 	if (ca->unit) {
 		coreaudio_stop(ca);
 
@@ -728,6 +735,7 @@ static void coreaudio_uninit(struct coreaudio_data *ca)
 	}
 
 	ca->au_initialized = false;
+	mac_ca_tap_destroy(&ca->tap);
 
 	buf_list_free(ca->buf_list);
 	ca->buf_list = NULL;
@@ -792,8 +800,39 @@ static void coreaudio_destroy(void *data)
 	}
 }
 
+void *coreaudio_tap_input_create(obs_source_t *source, struct mac_ca_tap *tap)
+{
+	struct coreaudio_data *ca = bzalloc(sizeof(*ca));
+	ca->input = true;
+	ca->fixed_tap = true;
+	ca->enable_downmix = true;
+	ca->source = source;
+	ca->device_name = bstrdup("CoreAudio Process Tap");
+	ca->tap = *tap;
+	ca->device_id = tap->device;
+	*tap = (struct mac_ca_tap){0};
+
+	if (!coreaudio_init_device(ca)) {
+		bfree(ca->device_name);
+		bfree(ca);
+		return NULL;
+	}
+	return ca;
+}
+
+void coreaudio_tap_input_destroy(void *data)
+{
+	struct coreaudio_data *ca = data;
+	if (!ca)
+		return;
+	coreaudio_uninit(ca);
+	bfree(ca->device_name);
+	bfree(ca);
+}
+
 static void coreaudio_set_channels(struct coreaudio_data *ca, obs_data_t *settings)
 {
+	bfree(ca->channel_map);
 	ca->channel_map = bzalloc(sizeof(SInt32) * MAX_AUDIO_CHANNELS);
 
 	char *device_config_name = sanitize_device_name(ca->device_uid);

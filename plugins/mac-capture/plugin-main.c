@@ -22,9 +22,10 @@ bool obs_module_load(void)
 		if (__builtin_available(macOS 13.0, *)) {
 			display_capture_info.output_flags |= OBS_SOURCE_DEPRECATED;
 			window_capture_info.output_flags |= OBS_SOURCE_DEPRECATED;
-			coreaudio_output_capture_info.output_flags |= OBS_SOURCE_DEPRECATED;
 			extern struct obs_source_info sck_audio_capture_info;
+			extern struct obs_source_info macos_app_audio_capture_info;
 			obs_register_source(&sck_audio_capture_info);
+			obs_register_source(&macos_app_audio_capture_info);
 		}
 	}
 	obs_register_source(&display_capture_info);

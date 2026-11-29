@@ -10,6 +10,10 @@
 #include <CoreMedia/CMSampleBuffer.h>
 #include <CoreVideo/CVPixelBuffer.h>
 
+#include "mac-iosurface-copy.h"
+#include "window-corner-fix.h"
+#include "window-resolution.h"
+
 #define MACCAP_LOG(level, msg, ...) blog(level, "[ mac-screencapture ]: " msg, ##__VA_ARGS__)
 #define MACCAP_ERR(msg, ...)        MACCAP_LOG(LOG_ERROR, msg, ##__VA_ARGS__)
 
@@ -20,8 +24,15 @@ typedef enum {
 } ScreenCaptureStreamType;
 
 typedef enum {
+    ScreenCaptureHighRefresh = 0,
+    ScreenCaptureMatchOBS = 1,
+    ScreenCaptureLegacyZeroCopy = 2,
+} ScreenCaptureFramePacing;
+
+typedef enum {
     ScreenCaptureAudioDesktopStream = 0,
     ScreenCaptureAudioApplicationStream = 1,
+    ScreenCaptureAudioExclusionStream = 2,
 } ScreenCaptureAudioStreamType;
 
 API_AVAILABLE(macos(12.5)) typedef SCDisplay *SCDisplayRef;
@@ -37,7 +48,17 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     obs_source_t *source;
 
     gs_effect_t *effect;
+    gs_effect_t *corner_effect;
+    struct window_corner_settings corner;
+    volatile long window_width;
+    volatile long window_height;
     gs_texture_t *tex;
+    struct mac_iosurface_copy snapshot;
+    ScreenCaptureFramePacing frame_pacing;
+    WindowResolutionMode resolution_mode;
+    CGSize window_points;
+    double window_native_scale;
+    uint64_t next_window_geometry_refresh;
 
     NSRect frame;
     bool hide_cursor;
@@ -45,13 +66,16 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     bool show_hidden_windows;
     bool show_empty_names;
     bool audio_only;
+    bool capture_audio;
+    bool window_audio_app_only;
 
     SCStream *disp;
+    SCStream *audio_disp;
+    dispatch_queue_t capture_queue;
     SCStreamConfiguration *stream_properties;
     SCShareableContent *shareable_content;
     ScreenCaptureDelegate *capture_delegate;
 
-    os_event_t *stream_start_completed;
     os_sem_t *shareable_content_available;
     IOSurfaceRef current, prev;
     bool capture_failed;
@@ -68,6 +92,12 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
 bool is_screen_capture_available(void);
 
 OSType sck_get_preferred_pixel_format(void);
+
+API_AVAILABLE(macos(12.5))
+bool screen_capture_start_stream(struct screen_capture *sc, SCStream *stream, bool video, bool audio);
+
+API_AVAILABLE(macos(12.5))
+void screen_capture_stop_stream(struct screen_capture *sc, SCStream *stream, bool video, bool audio);
 
 API_AVAILABLE(macos(12.5)) void screen_capture_build_content_list(struct screen_capture *sc, bool display_capture);
 

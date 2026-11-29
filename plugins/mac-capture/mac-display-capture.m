@@ -7,6 +7,7 @@
 #import <CoreGraphics/CGDisplayStream.h>
 #import <Cocoa/Cocoa.h>
 
+#include "mac-iosurface-copy.h"
 #include "window-utils.h"
 
 enum crop_mode {
@@ -28,6 +29,7 @@ struct display_capture {
     gs_samplerstate_t *sampler;
     gs_effect_t *effect;
     gs_texture_t *tex;
+    struct mac_iosurface_copy snapshot;
     gs_vertbuffer_t *vertbuf;
 
     NSScreen *screen;
@@ -45,7 +47,7 @@ struct display_capture {
 
     os_event_t *disp_finished;
     CGDisplayStreamRef disp;
-    IOSurfaceRef current, prev;
+    IOSurfaceRef current;
 
     pthread_mutex_t mutex;
 };
@@ -62,22 +64,10 @@ static void destroy_display_stream(struct display_capture *dc)
         os_event_wait(dc->disp_finished);
     }
 
-    if (dc->tex) {
-        gs_texture_destroy(dc->tex);
-        dc->tex = NULL;
-    }
-
-    if (dc->current) {
-        IOSurfaceDecrementUseCount(dc->current);
-        CFRelease(dc->current);
-        dc->current = NULL;
-    }
-
-    if (dc->prev) {
-        IOSurfaceDecrementUseCount(dc->prev);
-        CFRelease(dc->prev);
-        dc->prev = NULL;
-    }
+    mac_iosurface_copy_destroy(&dc->snapshot);
+    dc->tex = NULL;
+    mac_iosurface_release(dc->current);
+    dc->current = NULL;
 
     if (dc->disp) {
         CFRelease(dc->disp);
@@ -164,10 +154,7 @@ static inline void display_stream_update(struct display_capture *dc, CGDisplaySt
         pthread_mutex_unlock(&dc->mutex);
     }
 
-    if (prev_current) {
-        IOSurfaceDecrementUseCount(prev_current);
-        CFRelease(prev_current);
-    }
+    mac_iosurface_release(prev_current);
 
     size_t dropped_frames = CGDisplayStreamUpdateGetDropCount(update_ref);
     if (dropped_frames > 0)
@@ -203,7 +190,7 @@ static bool init_display_stream(struct display_capture *dc)
 
     NSDictionary *dict = @{
         (__bridge NSString *) kCGDisplayStreamSourceRect: rect_dict,
-        (__bridge NSString *) kCGDisplayStreamQueueDepth: @5,
+        (__bridge NSString *) kCGDisplayStreamQueueDepth: @3,
         (__bridge NSString *) kCGDisplayStreamShowCursor: (id) show_cursor_cf,
     };
 
@@ -221,7 +208,13 @@ static bool init_display_stream(struct display_capture *dc)
             display_stream_update(dc, status, displayTime, frameSurface, updateRef);
         });
 
-    return !CGDisplayStreamStart(dc->disp);
+    if (!dc->disp)
+        return false;
+    if (CGDisplayStreamStart(dc->disp) == kCGErrorSuccess)
+        return true;
+    CFRelease(dc->disp);
+    dc->disp = NULL;
+    return false;
 }
 
 bool init_vertbuf(struct display_capture *dc)
@@ -253,15 +246,13 @@ static void *display_capture_create(obs_data_t *settings, obs_source_t *source)
     struct display_capture *dc = bzalloc(sizeof(struct display_capture));
 
     dc->source = source;
+    init_window(&dc->window, settings);
+    pthread_mutex_init(&dc->mutex, NULL);
     dc->hide_cursor = !obs_data_get_bool(settings, "show_cursor");
 
     obs_enter_graphics();
 
-    if (gs_get_device_type() == GS_DEVICE_OPENGL) {
-        dc->effect = obs_get_base_effect(OBS_EFFECT_DEFAULT_RECT);
-    } else {
-        dc->effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-    }
+    dc->effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 
     if (!dc->effect)
         goto fail;
@@ -282,12 +273,9 @@ static void *display_capture_create(obs_data_t *settings, obs_source_t *source)
 
     obs_leave_graphics();
 
-    init_window(&dc->window, settings);
     load_crop(dc, settings);
 
     dc->display = get_display_migrate_settings(settings);
-
-    pthread_mutex_init(&dc->mutex, NULL);
 
     if (!init_display_stream(dc))
         goto fail;
@@ -314,34 +302,24 @@ static void build_sprite(struct gs_vb_data *data, float fcx, float fcy, float st
     vec2_set(tvarray + 3, end_u, end_v);
 }
 
-static inline void build_sprite_rect(struct gs_vb_data *data, float origin_x, float origin_y, float end_x, float end_y)
-{
-    build_sprite(data, fabsf(end_x - origin_x), fabsf(end_y - origin_y), origin_x, end_x, origin_y, end_y);
-}
-
 static void display_capture_video_tick(void *data, float seconds)
 {
     UNUSED_PARAMETER(seconds);
 
     struct display_capture *dc = data;
 
-    if (!dc->current)
-        return;
-    if (!obs_source_showing(dc->source))
-        return;
-
-    IOSurfaceRef prev_prev = dc->prev;
     if (pthread_mutex_lock(&dc->mutex))
         return;
-    dc->prev = dc->current;
+    IOSurfaceRef surface = dc->current;
     dc->current = NULL;
+    bool on_screen = dc->on_screen;
+    CGRect window_rect = dc->window_rect;
     pthread_mutex_unlock(&dc->mutex);
 
-    if (prev_prev == dc->prev)
+    if (!obs_source_showing(dc->source) || (requires_window(dc->crop) && !on_screen)) {
+        mac_iosurface_release(surface);
         return;
-
-    if (requires_window(dc->crop) && !dc->on_screen)
-        goto cleanup;
+    }
 
     CGPoint origin = {0.f};
     CGPoint end = {0.f};
@@ -367,28 +345,23 @@ static void display_capture_video_tick(void *data, float seconds)
             end.y -= dc->crop_rect.size.height;
             end.x -= dc->crop_rect.size.width;
         case CROP_TO_WINDOW:
-            origin.x += x = dc->window_rect.origin.x - dc->frame.origin.x;
-            origin.y += y = dc->window_rect.origin.y - dc->frame.origin.y;
-            end.y += dc->window_rect.size.height + y;
-            end.x += dc->window_rect.size.width + x;
+            origin.x += x = window_rect.origin.x - dc->frame.origin.x;
+            origin.y += y = window_rect.origin.y - dc->frame.origin.y;
+            end.y += window_rect.size.height + y;
+            end.x += window_rect.size.width + x;
             break;
     }
 
     obs_enter_graphics();
-    build_sprite_rect(gs_vertexbuffer_get_data(dc->vertbuf), (float) origin.x, (float) origin.y, (float) end.x,
-                      (float) end.y);
-
-    if (dc->tex)
-        gs_texture_rebind_iosurface(dc->tex, dc->prev);
-    else
-        dc->tex = gs_texture_create_from_iosurface(dc->prev);
-    obs_leave_graphics();
-
-cleanup:
-    if (prev_prev) {
-        IOSurfaceDecrementUseCount(prev_prev);
-        CFRelease(prev_prev);
+    dc->tex = mac_iosurface_copy_take(&dc->snapshot, surface);
+    if (dc->tex) {
+        float width = (float) gs_texture_get_width(dc->tex);
+        float height = (float) gs_texture_get_height(dc->tex);
+        build_sprite(gs_vertexbuffer_get_data(dc->vertbuf), (float) fabs(end.x - origin.x),
+                     (float) fabs(end.y - origin.y), (float) origin.x / width, (float) end.x / width,
+                     (float) origin.y / height, (float) end.y / height);
     }
+    obs_leave_graphics();
 }
 
 static void display_capture_video_render(void *data, gs_effect_t *effect)

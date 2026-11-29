@@ -19,6 +19,8 @@
 
 #import <OBSApp.hpp>
 
+#include <QWindow>
+
 #import <util/threading.h>
 
 #import <AVFoundation/AVFoundation.h>
@@ -130,8 +132,13 @@ void SetAlwaysOnTop(QWidget *window, bool enable)
 
 bool SetDisplayAffinitySupported(void)
 {
-    // Not implemented yet
-    return false;
+    return true;
+}
+
+void SetMacWindowSharingType(QWindow *window, bool hideFromCapture)
+{
+    NSView *view = (__bridge NSView *)reinterpret_cast<void *>(window->winId());
+    [view.window setSharingType:hideFromCapture ? NSWindowSharingNone : NSWindowSharingReadOnly];
 }
 
 typedef void (*set_int_t)(int);

@@ -7,6 +7,8 @@
 #import <Cocoa/Cocoa.h>
 
 #include "window-utils.h"
+#include "window-corner-fix.h"
+#include "window-resolution.h"
 
 struct window_capture {
     obs_source_t *source;
@@ -17,7 +19,8 @@ struct window_capture {
     //CGWindowListOption  window_option;
     CGWindowImageOption image_option;
 
-    CGColorSpaceRef color_space;
+    pthread_mutex_t settings_lock;
+    struct window_corner_settings corner;
 
     DARRAY(uint8_t) buffer;
 
@@ -26,7 +29,7 @@ struct window_capture {
     os_event_t *stop_event;
 };
 
-static CGImageRef get_image(struct window_capture *wc)
+static CGImageRef get_image(struct window_capture *wc, CGWindowImageOption option)
 {
     NSArray *arr = (NSArray *) CGWindowListCreate(kCGWindowListOptionIncludingWindow, wc->window.window_id);
     [arr autorelease];
@@ -35,13 +38,17 @@ static CGImageRef get_image(struct window_capture *wc)
         return NULL;
 
     return CGWindowListCreateImage(CGRectNull, kCGWindowListOptionIncludingWindow, wc->window.window_id,
-                                   wc->image_option);
+                                   option);
 }
 
 static inline void capture_frame(struct window_capture *wc)
 {
     uint64_t ts = os_gettime_ns();
-    CGImageRef img = get_image(wc);
+    pthread_mutex_lock(&wc->settings_lock);
+    struct window_corner_settings corner = wc->corner;
+    CGWindowImageOption option = wc->image_option;
+    pthread_mutex_unlock(&wc->settings_lock);
+    CGImageRef img = get_image(wc, option);
     if (!img)
         return;
 
@@ -54,14 +61,31 @@ static inline void capture_frame(struct window_capture *wc)
     }
 
     CGDataProviderRef provider = CGImageGetDataProvider(img);
-    CFDataRef data = CGDataProviderCopyData(provider);
+    CFDataRef data = provider ? CGDataProviderCopyData(provider) : NULL;
+    size_t stride = CGImageGetBytesPerRow(img);
+    if (!data || width > UINT32_MAX || height > UINT32_MAX || stride > UINT32_MAX ||
+        !stride || height > (size_t) CFDataGetLength(data) / stride) {
+        if (data)
+            CFRelease(data);
+        CGImageRelease(img);
+        return;
+    }
+
+    uint8_t *pixels = (uint8_t *) CFDataGetBytePtr(data);
+    if (corner.mode == WINDOW_CORNER_BOTTOM || corner.mode == WINDOW_CORNER_ALL ||
+        corner.mode == WINDOW_CORNER_SOLID) {
+        da_resize(wc->buffer, stride * height);
+        memcpy(wc->buffer.array, pixels, stride * height);
+        pixels = wc->buffer.array;
+        window_corner_fill_bgra(&corner, pixels, (uint32_t) width, (uint32_t) height, (uint32_t) stride);
+    }
 
     struct obs_source_frame frame = {
         .format = VIDEO_FORMAT_BGRA,
         .width = (uint32_t) width,
-        .height = (uint32_t) height,
-        .data[0] = (uint8_t *) CFDataGetBytePtr(data),
-        .linesize[0] = (uint32_t) CGImageGetBytesPerRow(img),
+        .height = window_corner_output_height(&corner, (uint32_t) height),
+        .data[0] = pixels,
+        .linesize[0] = (uint32_t) stride,
         .timestamp = ts,
     };
 
@@ -94,14 +118,14 @@ static inline void *window_capture_create_internal(obs_data_t *settings, obs_sou
 
     wc->source = source;
 
-    wc->color_space = CGColorSpaceCreateDeviceRGB();
+    pthread_mutex_init(&wc->settings_lock, NULL);
+    wc->corner = window_corner_read(settings);
 
     da_init(wc->buffer);
 
     init_window(&wc->window, settings);
 
-    wc->image_option = obs_data_get_bool(settings, "show_shadow") ? kCGWindowImageDefault
-                                                                  : kCGWindowImageBoundsIgnoreFraming;
+    wc->image_option = window_capture_image_options(obs_data_get_bool(settings, "show_shadow"));
 
     os_event_init(&wc->capture_event, OS_EVENT_TYPE_AUTO);
     os_event_init(&wc->stop_event, OS_EVENT_TYPE_MANUAL);
@@ -127,7 +151,7 @@ static void window_capture_destroy(void *data)
 
     pthread_join(cap->capture_thread, NULL);
 
-    CGColorSpaceRelease(cap->color_space);
+    pthread_mutex_destroy(&cap->settings_lock);
 
     da_free(cap->buffer);
 
@@ -143,25 +167,34 @@ static void window_capture_defaults(obs_data_t *settings)
 {
     obs_data_set_default_bool(settings, "show_shadow", false);
     window_defaults(settings);
+    window_corner_defaults(settings);
 }
 
-static obs_properties_t *window_capture_properties(void *unused)
+static obs_properties_t *window_capture_properties(void *data)
 {
-    UNUSED_PARAMETER(unused);
-
+    struct window_capture *wc = data;
     obs_properties_t *props = obs_properties_create();
 
     add_window_properties(props);
 
     obs_properties_add_bool(props, "show_shadow", obs_module_text("WindowCapture.ShowShadow"));
+    window_corner_add_properties(props, true);
+    if (wc) {
+        pthread_mutex_lock(&wc->settings_lock);
+        enum window_corner_mode mode = wc->corner.mode;
+        pthread_mutex_unlock(&wc->settings_lock);
+        window_corner_set_visibility(props, true, mode);
+    }
 
     return props;
 }
 
 static inline void window_capture_update_internal(struct window_capture *wc, obs_data_t *settings)
 {
-    wc->image_option = obs_data_get_bool(settings, "show_shadow") ? kCGWindowImageDefault
-                                                                  : kCGWindowImageBoundsIgnoreFraming;
+    pthread_mutex_lock(&wc->settings_lock);
+    wc->image_option = window_capture_image_options(obs_data_get_bool(settings, "show_shadow"));
+    wc->corner = window_corner_read(settings);
+    pthread_mutex_unlock(&wc->settings_lock);
 
     update_window(&wc->window, settings);
 

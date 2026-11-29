@@ -9,13 +9,21 @@ target_sources(
     audio-device-enum.c
     audio-device-enum.h
     mac-audio.c
+    mac-ca-tap.h
+    mac-ca-tap.m
     mac-display-capture.m
+    mac-iosurface-copy.h
+    mac-iosurface-copy.m
     mac-sck-audio-capture.m
     mac-sck-common.h
     mac-sck-common.m
     mac-sck-video-capture.m
     mac-window-capture.m
     plugin-main.c
+    window-corner-fix.c
+    window-corner-fix.h
+    window-resolution.h
+    window-resolution.m
     window-utils.h
     window-utils.m
 )
@@ -28,9 +36,11 @@ target_link_libraries(
     "$<LINK_LIBRARY:FRAMEWORK,Cocoa.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,CoreAudio.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,CoreFoundation.framework>"
+    "$<LINK_LIBRARY:FRAMEWORK,CoreGraphics.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,CoreMedia.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,CoreVideo.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,IOSurface.framework>"
+    "$<LINK_LIBRARY:FRAMEWORK,OpenGL.framework>"
     "$<LINK_LIBRARY:WEAK_FRAMEWORK,ScreenCaptureKit.framework>"
 )
 

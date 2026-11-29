@@ -5,14 +5,21 @@
 
 #include "audio-device-enum.h"
 
-/* ugh, because mac has no means of capturing output, we have to basically
- * mark soundflower, wavtap and sound siphon as output devices. */
-static inline bool device_is_input(char *device)
+#include "mac-ca-tap.h"
+
+bool coreaudio_uid_is_loopback(const char *uid)
 {
-	return astrstri(device, "soundflower") == NULL && astrstri(device, "wavtap") == NULL &&
-	       astrstri(device, "soundsiphon") == NULL && astrstri(device, "ishowu") == NULL &&
-	       astrstri(device, "blackhole") == NULL && astrstri(device, "loopback") == NULL &&
-	       astrstri(device, "groundcontrol") == NULL && astrstri(device, "vbcable") == NULL;
+	return astrstri(uid, "soundflower") || astrstri(uid, "wavtap") ||
+	       astrstri(uid, "soundsiphon") || astrstri(uid, "ishowu") ||
+	       astrstri(uid, "blackhole") || astrstri(uid, "loopback") ||
+	       astrstri(uid, "groundcontrol") || astrstri(uid, "vbcable");
+}
+
+bool coreaudio_device_has_streams(AudioDeviceID id, AudioObjectPropertyScope scope)
+{
+	AudioObjectPropertyAddress addr = {kAudioDevicePropertyStreams, scope, kAudioObjectPropertyElementMain};
+	UInt32 size = 0;
+	return AudioObjectGetPropertyDataSize(id, &addr, 0, NULL, &size) == noErr && size >= sizeof(AudioStreamID);
 }
 
 static inline bool enum_success(OSStatus stat, const char *msg)
@@ -35,17 +42,11 @@ static bool coreaudio_enum_device(enum_device_proc_t proc, void *param, AudioDev
 	bool enum_next = true;
 	OSStatus stat;
 
-	AudioObjectPropertyAddress addr = {kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput,
+	AudioObjectPropertyAddress addr = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal,
 					   kAudioObjectPropertyElementMain};
-
-	/* check to see if it's a mac input device */
-	AudioObjectGetPropertyDataSize(id, &addr, 0, NULL, &size);
-	if (!size)
-		return true;
 
 	size = sizeof(CFStringRef);
 
-	addr.mSelector = kAudioDevicePropertyDeviceUID;
 	stat = AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &cf_uid);
 	if (!enum_success(stat, "get audio device UID"))
 		return true;
@@ -71,7 +72,6 @@ static void enum_devices(enum_device_proc_t proc, void *param)
 					   kAudioObjectPropertyElementMain};
 
 	UInt32 size = 0;
-	UInt32 count;
 	OSStatus stat;
 	AudioDeviceID *ids;
 
@@ -80,12 +80,11 @@ static void enum_devices(enum_device_proc_t proc, void *param)
 		return;
 
 	ids = bmalloc(size);
-	count = size / sizeof(AudioDeviceID);
 
 	stat = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, ids);
 
 	if (enum_success(stat, "get kAudioObjectSystemObject data"))
-		for (UInt32 i = 0; i < count; i++)
+		for (UInt32 i = 0; i < size / sizeof(*ids); i++)
 			if (!coreaudio_enum_device(proc, param, ids[i]))
 				break;
 
@@ -109,13 +108,20 @@ static bool coreaudio_enum_add_device(void *param, CFStringRef cf_name, CFString
 	if (!cfstr_copy_dstr(cf_uid, kCFStringEncodingUTF8, &item.value))
 		goto fail;
 
-	if (data->input || !device_is_input(item.value.array))
+	if (strncmp(item.value.array, OBS_AUDIO_TAP_DEVICE_UID_PREFIX,
+		    sizeof(OBS_AUDIO_TAP_DEVICE_UID_PREFIX) - 1) == 0)
+		goto fail;
+
+	bool has_input = coreaudio_device_has_streams(id, kAudioDevicePropertyScopeInput);
+	bool loopback = coreaudio_uid_is_loopback(item.value.array);
+	bool has_output = !data->input && mac_ca_tap_supported() &&
+			  coreaudio_device_has_streams(id, kAudioDevicePropertyScopeOutput);
+	if (data->input ? (has_input && !loopback) : (has_output || (has_input && loopback)))
 		device_list_add(data->list, &item);
 
 fail:
 	device_item_free(&item);
 
-	UNUSED_PARAMETER(id);
 	return true;
 }
 
@@ -135,5 +141,5 @@ bool coreaudio_get_device_id(CFStringRef uid, AudioDeviceID *id)
 
 	OSStatus result =
 		AudioObjectGetPropertyData(kAudioObjectSystemObject, &propertyAddress, 0, NULL, &size, &translation);
-	return result == noErr;
+	return result == noErr && *id != kAudioObjectUnknown;
 }

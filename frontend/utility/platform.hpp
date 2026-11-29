@@ -35,6 +35,10 @@ bool IsAlwaysOnTop(QWidget *window);
 void SetAlwaysOnTop(QWidget *window, bool enable);
 
 bool SetDisplayAffinitySupported(void);
+#ifdef __APPLE__
+class QWindow;
+void SetMacWindowSharingType(QWindow *window, bool hideFromCapture);
+#endif
 
 bool HighContrastEnabled();
 

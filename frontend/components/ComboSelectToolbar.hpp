@@ -18,5 +18,5 @@ public:
 	virtual void Init();
 
 public slots:
-	void on_device_currentIndexChanged(int idx);
+	virtual void on_device_currentIndexChanged(int idx);
 };

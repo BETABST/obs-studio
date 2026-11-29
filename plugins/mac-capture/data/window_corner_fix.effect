@@ -1,0 +1,72 @@
+uniform float4x4 ViewProj;
+uniform CORNER_IMAGE_TYPE image;
+uniform float2 tex_size;
+uniform float2 uv_to_pixel;
+uniform float visible_ratio;
+uniform int corner_mode;
+uniform float corner_radius;
+uniform float3 fill_color;
+
+sampler_state window_sampler {
+    Filter   = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct VertexData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertexData VSWindow(VertexData vert_in)
+{
+    VertexData result;
+    result.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+    result.uv = float2(vert_in.uv.x, vert_in.uv.y * visible_ratio);
+    return result;
+}
+
+float4 PSPatchCorners(VertexData vert_in) : TARGET
+{
+    float4 source = image.Sample(window_sampler, vert_in.uv);
+    float2 p = vert_in.uv * uv_to_pixel;
+    float radius = min(corner_radius, floor(min(tex_size.x, tex_size.y) * 0.45));
+    float horizontal = min(p.x, tex_size.x - p.x);
+    float vertical = min(p.y, tex_size.y - p.y);
+    bool bottom = p.y > tex_size.y * 0.5;
+    bool corner = min(tex_size.x, tex_size.y) >= 8.0 && horizontal < radius && vertical < radius;
+
+    if (corner && (corner_mode == 1 || (corner_mode == 0 && bottom))) {
+        float2 delta = float2(radius - horizontal, radius - vertical);
+        if (length(delta) >= max(radius - 3.0, 0.0) || source.a < 0.995) {
+            float x = min(radius + 3.5, floor((tex_size.x - 1.0) * 0.5) + 0.5);
+            float y = clamp(p.y, 3.5, tex_size.y - 3.5);
+            if (p.x > tex_size.x * 0.5)
+                x = tex_size.x - x;
+            float4 inside = image.Sample(window_sampler, float2(x, y) / uv_to_pixel);
+            if (inside.a < 0.9) {
+                y = min(radius + 3.5, floor((tex_size.y - 1.0) * 0.5) + 0.5);
+                if (bottom)
+                    y = tex_size.y - y;
+                inside = image.Sample(window_sampler, float2(x, y) / uv_to_pixel);
+            }
+            source = float4(inside.rgb / max(inside.a, 0.001), 1.0);
+        }
+    }
+
+    source.rgb = d65p3_to_rec709(srgb_nonlinear_to_linear(source.rgb));
+    if (corner && corner_mode == 3 && source.a < 1.0) {
+        source.rgb = source.rgb + srgb_nonlinear_to_linear(fill_color) * (1.0 - source.a);
+        source.a = 1.0;
+    }
+    return source;
+}
+
+technique DrawWindow
+{
+    pass
+    {
+        vertex_shader = VSWindow(vert_in);
+        pixel_shader  = PSPatchCorners(vert_in);
+    }
+}

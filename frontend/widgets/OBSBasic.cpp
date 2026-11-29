@@ -2040,6 +2040,8 @@ void OBSBasic::SetDisplayAffinity(QWindow *window)
 		}
 	}
 
+#elif defined(__APPLE__)
+	SetMacWindowSharingType(window, hideFromCapture);
 #else
 	// TODO: Implement for other platforms if possible. Don't forget to
 	// implement SetDisplayAffinitySupported too!

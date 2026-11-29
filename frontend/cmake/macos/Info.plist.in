@@ -14,5 +14,7 @@
 	<string>${SPARKLE_PUBLIC_KEY}</string>
 	<key>SUScheduledCheckInterval</key>
 	<integer>${SPARKLE_UPDATE_INTERVAL}</integer>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>OBS Studio needs access to system audio to capture audio from selected apps and output devices.</string>
 </dict>
 </plist>

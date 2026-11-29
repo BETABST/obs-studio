@@ -162,7 +162,8 @@ std::optional<QWidget *> OBSBasic::createContextBarWidget(obs_source_t *source)
 		contextBarWidget->Init();
 		return contextBarWidget;
 
-	} else if (strcmp(id, "wasapi_process_output_capture") == 0) {
+	} else if (strcmp(id, "wasapi_process_output_capture") == 0 || strcmp(id, "sck_audio_capture") == 0 ||
+		   strcmp(id, "macos_app_audio_capture") == 0) {
 		ApplicationAudioCaptureToolbar *contextBarWidget =
 			new ApplicationAudioCaptureToolbar(ui->emptySpace, source);
 		contextBarWidget->Init();

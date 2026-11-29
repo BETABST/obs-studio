@@ -657,7 +657,9 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	delete ui->processPriority;
 	delete ui->enableNewSocketLoop;
 	delete ui->enableLowLatencyMode;
+#ifndef __APPLE__
 	delete ui->hideOBSFromCapture;
+#endif
 #if !defined(__APPLE__) && !defined(__linux__)
 	delete ui->browserHWAccel;
 	delete ui->sourcesGroup;
@@ -668,7 +670,9 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	ui->processPriority = nullptr;
 	ui->enableNewSocketLoop = nullptr;
 	ui->enableLowLatencyMode = nullptr;
+#ifndef __APPLE__
 	ui->hideOBSFromCapture = nullptr;
+#endif
 #if !defined(__APPLE__) && !defined(__linux__)
 	ui->browserHWAccel = nullptr;
 	ui->sourcesGroup = nullptr;
@@ -1288,7 +1292,7 @@ void OBSBasicSettings::LoadGeneralSettings()
 	bool openStatsOnStartup = config_get_bool(main->Config(), "General", "OpenStatsOnStartup");
 	ui->openStatsOnStartup->setChecked(openStatsOnStartup);
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
 	if (ui->hideOBSFromCapture) {
 		bool hideWindowFromCapture =
 			config_get_bool(App()->GetUserConfig(), "BasicWindow", "HideOBSWindowsFromCapture");
@@ -3051,7 +3055,7 @@ void OBSBasicSettings::SaveGeneralSettings()
 		forceUpdateCheck = true;
 	}
 #endif
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 	if (ui->hideOBSFromCapture && WidgetChanged(ui->hideOBSFromCapture)) {
 		bool hide_window = ui->hideOBSFromCapture->isChecked();
 		config_set_bool(App()->GetUserConfig(), "BasicWindow", "HideOBSWindowsFromCapture", hide_window);

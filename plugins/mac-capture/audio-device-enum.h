@@ -34,3 +34,6 @@ static inline void device_list_add(struct device_list *list, struct device_item 
 
 extern void coreaudio_enum_devices(struct device_list *list, bool input);
 extern bool coreaudio_get_device_id(CFStringRef uid, AudioDeviceID *id);
+
+bool coreaudio_device_has_streams(AudioDeviceID id, AudioObjectPropertyScope scope);
+bool coreaudio_uid_is_loopback(const char *uid);

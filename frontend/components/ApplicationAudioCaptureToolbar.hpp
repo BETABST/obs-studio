@@ -8,4 +8,7 @@ class ApplicationAudioCaptureToolbar : public ComboSelectToolbar {
 public:
 	ApplicationAudioCaptureToolbar(QWidget *parent, OBSSource source);
 	void Init() override;
+#ifdef __APPLE__
+	void on_device_currentIndexChanged(int idx) override;
+#endif
 };

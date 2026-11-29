@@ -1,4 +1,5 @@
 #include "mac-sck-common.h"
+#include <util/platform.h>
 #include <sys/sysctl.h>
 
 bool is_screen_capture_available(void)
@@ -34,13 +35,15 @@ OSType sck_get_preferred_pixel_format(void)
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type
 {
-    if (self.sc != NULL) {
-        if (type == SCStreamOutputTypeScreen && !self.sc->audio_only) {
-            screen_stream_video_update(self.sc, sampleBuffer);
+    @synchronized (self) {
+        struct screen_capture *sc = self.sc;
+        if (!sc || (stream != sc->disp && stream != sc->audio_disp))
+            return;
+        if (type == SCStreamOutputTypeScreen && !sc->audio_only && stream == sc->disp) {
+            screen_stream_video_update(sc, sampleBuffer);
         } else if (@available(macOS 13.0, *)) {
-            if (type == SCStreamOutputTypeAudio) {
-                screen_stream_audio_update(self.sc, sampleBuffer);
-            }
+            if (type == SCStreamOutputTypeAudio && (sc->audio_only || sc->capture_audio))
+                screen_stream_audio_update(sc, sampleBuffer);
         }
     }
 }
@@ -63,11 +66,71 @@ OSType sck_get_preferred_pixel_format(void)
 
     MACCAP_LOG(LOG_WARNING, "%s", errorMessage.UTF8String);
 
-    self.sc->capture_failed = true;
-    obs_source_update_properties(self.sc->source);
+    @synchronized (self) {
+        struct screen_capture *sc = self.sc;
+        if (!sc || (stream != sc->disp && stream != sc->audio_disp))
+            return;
+        sc->capture_failed = true;
+        obs_source_update_properties(sc->source);
+    }
 }
 
 @end
+
+bool screen_capture_start_stream(struct screen_capture *sc, SCStream *stream, bool video, bool audio)
+{
+    if (!stream)
+        return false;
+    NSError *error = nil;
+    // The compatibility engine attaches a video output; its delegate discards the frames.
+    if ((video || audio) &&
+        ![stream addStreamOutput:sc->capture_delegate type:SCStreamOutputTypeScreen
+              sampleHandlerQueue:sc->capture_queue error:&error]) {
+        MACCAP_ERR("Failed to attach screen output: %s", error.localizedDescription.UTF8String);
+        return false;
+    }
+    if (@available(macOS 13.0, *)) {
+        if (audio && ![stream addStreamOutput:sc->capture_delegate type:SCStreamOutputTypeAudio
+                           sampleHandlerQueue:sc->capture_queue error:&error]) {
+            MACCAP_ERR("Failed to attach audio output: %s", error.localizedDescription.UTF8String);
+            return false;
+        }
+    }
+
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block bool started = false;
+    [stream startCaptureWithCompletionHandler:^(NSError *start_error) {
+        started = start_error == nil;
+        if (start_error)
+            MACCAP_ERR("Failed to start stream: %s", start_error.localizedDescription.UTF8String);
+        dispatch_semaphore_signal(ready);
+    }];
+    dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+    dispatch_release(ready);
+    return started;
+}
+
+void screen_capture_stop_stream(struct screen_capture *sc, SCStream *stream, bool video, bool audio)
+{
+    if (!stream)
+        return;
+    if (video || audio)
+        [stream removeStreamOutput:sc->capture_delegate type:SCStreamOutputTypeScreen error:NULL];
+    if (@available(macOS 13.0, *)) {
+        if (audio)
+            [stream removeStreamOutput:sc->capture_delegate type:SCStreamOutputTypeAudio error:NULL];
+    }
+
+    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    [stream stopCaptureWithCompletionHandler:^(NSError *error) {
+        if (error && error.code != SCStreamErrorAttemptToStopStreamState)
+            MACCAP_LOG(LOG_WARNING, "Failed to stop stream: %s", error.localizedDescription.UTF8String);
+        dispatch_semaphore_signal(stopped);
+    }];
+    dispatch_semaphore_wait(stopped, DISPATCH_TIME_FOREVER);
+    dispatch_release(stopped);
+    dispatch_sync(sc->capture_queue, ^{});
+}
 
 #pragma mark - obs_properties
 
@@ -90,6 +153,7 @@ void screen_capture_build_content_list(struct screen_capture *sc, bool display_c
 
     os_sem_wait(sc->shareable_content_available);
     [sc->shareable_content release];
+    sc->shareable_content = nil;
     BOOL onScreenWindowsOnly = (display_capture) ? NO : !sc->show_hidden_windows;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:onScreenWindowsOnly
                                                  completionHandler:new_content_received];
@@ -229,108 +293,85 @@ bool build_application_list(struct screen_capture *sc, obs_properties_t *props)
 
 #pragma mark - audio/video
 
+static CGSize window_geometry_in_points(CGWindowID window)
+{
+    if (window == kCGNullWindowID)
+        return CGSizeZero;
+
+    CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window);
+    if (!windows)
+        return CGSizeZero;
+
+    CGRect bounds = CGRectZero;
+    if (CFArrayGetCount(windows)) {
+        CFDictionaryRef info = CFArrayGetValueAtIndex(windows, 0);
+        CFDictionaryRef rect = CFDictionaryGetValue(info, kCGWindowBounds);
+        if (rect)
+            CGRectMakeWithDictionaryRepresentation(rect, &bounds);
+    }
+    CFRelease(windows);
+    return bounds.size;
+}
+
+API_AVAILABLE(macos(12.5)) static CGSize window_frame_pixel_size(struct screen_capture *sc,
+                                                                  CMSampleBufferRef sample_buffer)
+{
+    // Track source window geometry in desktop points. ContentRect and ContentScale describe the output surface.
+    uint64_t now = os_gettime_ns();
+    if (now >= sc->next_window_geometry_refresh) {
+        CGSize points = window_geometry_in_points(sc->window);
+        if (points.width > 0.0 && points.height > 0.0)
+            sc->window_points = points;
+        sc->next_window_geometry_refresh = now + NSEC_PER_SEC / 4;
+    }
+
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample_buffer, false);
+    if (attachments && CFArrayGetCount(attachments)) {
+        CFDictionaryRef frame = CFArrayGetValueAtIndex(attachments, 0);
+        CFNumberRef scale_value = CFDictionaryGetValue(frame, SCStreamFrameInfoScaleFactor);
+        double scale = 0.0;
+        if (scale_value && CFGetTypeID(scale_value) == CFNumberGetTypeID() &&
+            CFNumberGetValue(scale_value, kCFNumberDoubleType, &scale) && isfinite(scale) && scale >= 1.0 &&
+            scale <= 4.0) {
+            sc->window_native_scale = scale;
+        }
+    }
+
+    return window_resolution_target(sc->resolution_mode, sc->window_points, sc->window_native_scale);
+}
+
 API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture *sc, CMSampleBufferRef sample_buffer)
 {
-    bool frame_detail_errored = false;
-    float scale_factor = 1.0f;
-    CGRect window_rect = {};
-
-    CFArrayRef attachments_array = CMSampleBufferGetSampleAttachmentsArray(sample_buffer, false);
-    if (sc->capture_type == ScreenCaptureWindowStream && attachments_array != NULL &&
-        CFArrayGetCount(attachments_array) > 0) {
-        CFDictionaryRef attachments_dict = CFArrayGetValueAtIndex(attachments_array, 0);
-        if (attachments_dict != NULL) {
-            CFTypeRef frame_scale_factor = CFDictionaryGetValue(attachments_dict, SCStreamFrameInfoScaleFactor);
-            if (frame_scale_factor != NULL) {
-                Boolean result = CFNumberGetValue((CFNumberRef) frame_scale_factor, kCFNumberFloatType, &scale_factor);
-                if (result == false) {
-                    scale_factor = 1.0f;
-                    frame_detail_errored = true;
-                }
-            }
-
-            CFTypeRef content_rect_dict = CFDictionaryGetValue(attachments_dict, SCStreamFrameInfoContentRect);
-            CFTypeRef content_scale_factor = CFDictionaryGetValue(attachments_dict, SCStreamFrameInfoContentScale);
-            if ((content_rect_dict != NULL) && (content_scale_factor != NULL)) {
-                CGRect content_rect = {};
-                float points_to_pixels = 0.0f;
-
-                Boolean result =
-                    CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef) content_rect_dict, &content_rect);
-                if (result == false) {
-                    content_rect = CGRectZero;
-                    frame_detail_errored = true;
-                }
-                result = CFNumberGetValue((CFNumberRef) content_scale_factor, kCFNumberFloatType, &points_to_pixels);
-                if (result == false) {
-                    points_to_pixels = 1.0f;
-                    frame_detail_errored = true;
-                }
-
-                window_rect.origin = content_rect.origin;
-                window_rect.size.width = content_rect.size.width / points_to_pixels * scale_factor;
-                window_rect.size.height = content_rect.size.height / points_to_pixels * scale_factor;
-            }
-        }
-    }
-
     CVImageBufferRef image_buffer = CMSampleBufferGetImageBuffer(sample_buffer);
+    IOSurfaceRef frame_surface = image_buffer ? CVPixelBufferGetIOSurface(image_buffer) : NULL;
+    if (!frame_surface)
+        return;
 
-    CVPixelBufferLockBaseAddress(image_buffer, 0);
-    IOSurfaceRef frame_surface = CVPixelBufferGetIOSurface(image_buffer);
-    CVPixelBufferUnlockBaseAddress(image_buffer, 0);
+    CGSize dimensions = sc->capture_type == ScreenCaptureWindowStream
+        ? window_frame_pixel_size(sc, sample_buffer)
+        : CGSizeMake((CGFloat) CVPixelBufferGetWidth(image_buffer), (CGFloat) CVPixelBufferGetHeight(image_buffer));
+    if (pthread_mutex_lock(&sc->mutex))
+        return;
 
-    IOSurfaceRef prev_current = NULL;
+    bool resize = isfinite(dimensions.width) && isfinite(dimensions.height) && dimensions.width > 0 &&
+                  dimensions.height > 0 && !CGSizeEqualToSize(sc->frame.size, dimensions);
+    if (resize)
+        sc->frame.size = dimensions;
 
-    if (frame_surface && !pthread_mutex_lock(&sc->mutex)) {
-        bool needs_to_update_properties = false;
+    IOSurfaceRef prev_current = sc->current;
+    sc->current = frame_surface;
+    CFRetain(frame_surface);
+    IOSurfaceIncrementUseCount(frame_surface);
+    pthread_mutex_unlock(&sc->mutex);
+    mac_iosurface_release(prev_current);
 
-        if (!frame_detail_errored) {
-            if (sc->capture_type == ScreenCaptureWindowStream) {
-                if ((sc->frame.size.width != window_rect.size.width) ||
-                    (sc->frame.size.height != window_rect.size.height)) {
-                    sc->frame.size.width = window_rect.size.width;
-                    sc->frame.size.height = window_rect.size.height;
-                    needs_to_update_properties = true;
-                }
-            } else {
-                int width = CVPixelBufferGetWidth(image_buffer);
-                int height = CVPixelBufferGetHeight(image_buffer);
-
-                int frameWidth = (int) sc->frame.size.width;
-                int frameHeight = (int) sc->frame.size.height;
-
-                if ((frameWidth != width) || (frameHeight != height)) {
-                    sc->frame.size.width = width;
-                    sc->frame.size.height = height;
-                    needs_to_update_properties = true;
-                }
-            }
-        }
-
-        if (needs_to_update_properties) {
-            [sc->stream_properties setWidth:(size_t) sc->frame.size.width];
-            [sc->stream_properties setHeight:(size_t) sc->frame.size.height];
-
-            [sc->disp updateConfiguration:sc->stream_properties completionHandler:^(NSError *_Nullable error) {
-                if (error) {
-                    MACCAP_ERR("screen_stream_video_update: Failed to update stream properties with error %s\n",
-                               [[error localizedFailureReason] cStringUsingEncoding:NSUTF8StringEncoding]);
-                }
-            }];
-        }
-
-        prev_current = sc->current;
-        sc->current = frame_surface;
-        CFRetain(sc->current);
-        IOSurfaceIncrementUseCount(sc->current);
-
-        pthread_mutex_unlock(&sc->mutex);
-    }
-
-    if (prev_current) {
-        IOSurfaceDecrementUseCount(prev_current);
-        CFRelease(prev_current);
+    if (resize) {
+        [sc->stream_properties setWidth:(size_t) dimensions.width];
+        [sc->stream_properties setHeight:(size_t) dimensions.height];
+        [sc->disp updateConfiguration:sc->stream_properties completionHandler:^(NSError *error) {
+            if (error)
+                MACCAP_ERR("Failed to update stream dimensions: %s", error.localizedDescription.UTF8String);
+        }];
     }
 }
 
@@ -340,32 +381,47 @@ void screen_stream_audio_update(struct screen_capture *sc, CMSampleBufferRef sam
     const AudioStreamBasicDescription *audio_description =
         CMAudioFormatDescriptionGetStreamBasicDescription(format_description);
 
-    if (audio_description->mChannelsPerFrame < 1) {
+    if (!audio_description)
+        return;
+    if (audio_description->mChannelsPerFrame < 1 || audio_description->mChannelsPerFrame > MAX_AUDIO_CHANNELS) {
         MACCAP_ERR(
-            "screen_stream_audio_update: Received sample buffer has less than 1 channel per frame (mChannelsPerFrame set to '%d')\n",
+            "screen_stream_audio_update: Received sample buffer has an unsupported channel count (mChannelsPerFrame set to '%d')\n",
             audio_description->mChannelsPerFrame);
         return;
     }
 
     char *_Nullable bytes = NULL;
     CMBlockBufferRef data_buffer = CMSampleBufferGetDataBuffer(sample_buffer);
-    size_t data_buffer_length = CMBlockBufferGetDataLength(data_buffer);
-    CMBlockBufferGetDataPointer(data_buffer, 0, &data_buffer_length, NULL, &bytes);
+    if (!data_buffer)
+        return;
+    size_t data_buffer_length = 0;
+    size_t contiguous_length = 0;
+    if (CMBlockBufferGetDataPointer(data_buffer, 0, &contiguous_length, &data_buffer_length, &bytes) != noErr ||
+        contiguous_length != data_buffer_length)
+        return;
 
     CMTime presentation_time = CMSampleBufferGetOutputPresentationTimeStamp(sample_buffer);
+    if (!CMTIME_IS_NUMERIC(presentation_time))
+        return;
+
+    CMItemCount frames = CMSampleBufferGetNumSamples(sample_buffer);
+    uint32_t channels = audio_description->mChannelsPerFrame;
+    bool planar = (audio_description->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    if (frames <= 0 || frames > UINT32_MAX || audio_description->mBitsPerChannel != 32 ||
+        !(audio_description->mFormatFlags & kAudioFormatFlagIsFloat) ||
+        (size_t) frames > data_buffer_length / sizeof(float) / channels)
+        return;
 
     struct obs_source_audio audio_data = {};
 
-    for (uint32_t channel_idx = 0; channel_idx < audio_description->mChannelsPerFrame; ++channel_idx) {
-        uint32_t offset = (uint32_t) (data_buffer_length / audio_description->mChannelsPerFrame) * channel_idx;
-        audio_data.data[channel_idx] = (uint8_t *) bytes + offset;
-    }
+    uint32_t planes = planar ? channels : 1;
+    for (uint32_t channel = 0; channel < planes; ++channel)
+        audio_data.data[channel] = (uint8_t *) bytes + sizeof(float) * (size_t) frames * channel;
 
-    audio_data.frames =
-        (uint32_t) (data_buffer_length / audio_description->mBytesPerFrame / audio_description->mChannelsPerFrame);
-    audio_data.speakers = audio_description->mChannelsPerFrame;
+    audio_data.frames = (uint32_t) frames;
+    audio_data.speakers = (enum speaker_layout) channels;
     audio_data.samples_per_sec = (uint32_t) audio_description->mSampleRate;
     audio_data.timestamp = (uint64_t) (CMTimeGetSeconds(presentation_time) * NSEC_PER_SEC);
-    audio_data.format = AUDIO_FORMAT_FLOAT_PLANAR;
+    audio_data.format = planar ? AUDIO_FORMAT_FLOAT_PLANAR : AUDIO_FORMAT_FLOAT;
     obs_source_output_audio(sc->source, &audio_data);
 }
