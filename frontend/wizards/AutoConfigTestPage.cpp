@@ -808,15 +808,9 @@ void AutoConfigTestPage::FindIdealHardwareResolution()
 		}
 
 		AutoConfig::Encoder encType = wiz->streamingEncoder;
-		bool nvenc = encType == AutoConfig::Encoder::NVENC;
-
 		int minBitrate = EstimateMinBitrate(cx, cy, fps_num, fps_den);
 
-		/* most hardware encoders don't have a good quality to bitrate
-		 * ratio, so increase the minimum bitrate estimate for them.
-		 * NVENC currently is the exception because of the improvements
-		 * its made to its quality in recent generations. */
-		if (!nvenc) {
+		if (encType != AutoConfig::Encoder::NVENC && encType != AutoConfig::Encoder::Apple) {
 			minBitrate = minBitrate * 114 / 100;
 		}
 
@@ -946,7 +940,8 @@ void AutoConfigTestPage::TestRecordingEncoderThread()
 		wiz->recordingEncoder = AutoConfig::Encoder::x264;
 	}
 
-	if (wiz->recordingEncoder != AutoConfig::Encoder::NVENC) {
+	if (wiz->recordingEncoder != AutoConfig::Encoder::NVENC &&
+	    wiz->recordingEncoder != AutoConfig::Encoder::Apple) {
 		if (!recordingOnly) {
 			wiz->recordingEncoder = AutoConfig::Encoder::Stream;
 			wiz->recordingQuality = AutoConfig::Quality::Stream;

@@ -3,6 +3,8 @@ uniform CORNER_IMAGE_TYPE image;
 uniform float2 tex_size;
 uniform float2 uv_to_pixel;
 uniform float visible_ratio;
+uniform float top_crop_ratio;
+uniform int top_cropped;
 uniform int corner_mode;
 uniform float corner_radius;
 uniform float3 fill_color;
@@ -22,7 +24,7 @@ VertexData VSWindow(VertexData vert_in)
 {
     VertexData result;
     result.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
-    result.uv = float2(vert_in.uv.x, vert_in.uv.y * visible_ratio);
+    result.uv = float2(vert_in.uv.x, top_crop_ratio * tex_size.y / uv_to_pixel.y + vert_in.uv.y * visible_ratio);
     return result;
 }
 
@@ -34,7 +36,8 @@ float4 PSPatchCorners(VertexData vert_in) : TARGET
     float horizontal = min(p.x, tex_size.x - p.x);
     float vertical = min(p.y, tex_size.y - p.y);
     bool bottom = p.y > tex_size.y * 0.5;
-    bool corner = min(tex_size.x, tex_size.y) >= 8.0 && horizontal < radius && vertical < radius;
+    bool corner = min(tex_size.x, tex_size.y) >= 8.0 && horizontal < radius && vertical < radius &&
+                  (bottom || top_cropped == 0);
 
     if (corner && (corner_mode == 1 || (corner_mode == 0 && bottom))) {
         float2 delta = float2(radius - horizontal, radius - vertical);
@@ -50,11 +53,14 @@ float4 PSPatchCorners(VertexData vert_in) : TARGET
                     y = tex_size.y - y;
                 inside = image.Sample(window_sampler, float2(x, y) / uv_to_pixel);
             }
-            source = float4(inside.rgb / max(inside.a, 0.001), 1.0);
+            source = float4(srgb_nonlinear_to_linear(inside.rgb) / max(inside.a, 0.001), 1.0);
+            source.rgb = saturate(d65p3_to_rec709(source.rgb));
+            return source;
         }
     }
 
-    source.rgb = d65p3_to_rec709(srgb_nonlinear_to_linear(source.rgb));
+    source.rgb = srgb_nonlinear_to_linear(source.rgb) / max(source.a, 0.001);
+    source.rgb = saturate(d65p3_to_rec709(source.rgb)) * source.a;
     if (corner && corner_mode == 3 && source.a < 1.0) {
         source.rgb = source.rgb + srgb_nonlinear_to_linear(fill_color) * (1.0 - source.a);
         source.a = 1.0;

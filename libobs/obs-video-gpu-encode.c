@@ -265,7 +265,20 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		return false;
 	if (os_event_init(&video->gpu_encode_inactive, OS_EVENT_TYPE_MANUAL) != 0)
 		return false;
-	if (pthread_create(&video->gpu_encode_thread, NULL, gpu_encode_thread, video) != 0)
+#ifdef __APPLE__
+	pthread_attr_t attr;
+	int thread_result;
+	if (pthread_attr_init(&attr) == 0) {
+		pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+		thread_result = pthread_create(&video->gpu_encode_thread, &attr, gpu_encode_thread, video);
+		pthread_attr_destroy(&attr);
+	} else {
+		thread_result = pthread_create(&video->gpu_encode_thread, NULL, gpu_encode_thread, video);
+	}
+#else
+	int thread_result = pthread_create(&video->gpu_encode_thread, NULL, gpu_encode_thread, video);
+#endif
+	if (thread_result != 0)
 		return false;
 
 	os_event_signal(video->gpu_encode_inactive);

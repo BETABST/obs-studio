@@ -864,16 +864,22 @@ static void InputMethodChangedProc(CFNotificationCenterRef center __unused, void
                                    CFDictionaryRef userInfo __unused)
 {
     struct obs_core_hotkeys *hotkeys = observer;
+    pthread_mutex_lock(&hotkeys->mutex);
     obs_hotkeys_platform_t *platform = hotkeys->platform_context;
 
-    pthread_mutex_lock(&hotkeys->mutex);
-
-    if (platform->layout_data) {
-        CFRelease(platform->layout_data);
+    if (!platform) {
+        pthread_mutex_unlock(&hotkeys->mutex);
+        return;
     }
 
+    if (platform->layout_data)
+        CFRelease(platform->layout_data);
+    if (platform->tis)
+        CFRelease(platform->tis);
+
     platform->tis = TISCopyCurrentKeyboardLayoutInputSource();
-    platform->layout_data = (CFDataRef) TISGetInputSourceProperty(platform->tis, kTISPropertyUnicodeKeyLayoutData);
+    platform->layout_data = platform->tis
+        ? (CFDataRef) TISGetInputSourceProperty(platform->tis, kTISPropertyUnicodeKeyLayoutData) : NULL;
 
     if (!platform->layout_data) {
         blog(LOG_ERROR, "hotkeys-cocoa: Failed to retrieve keyboard layout data");

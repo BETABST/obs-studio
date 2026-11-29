@@ -13,7 +13,8 @@ API_AVAILABLE(macos(12.5)) static void destroy_screen_stream(struct screen_captu
     screen_capture_stop_stream(sc, sc->audio_disp, false, true);
     screen_capture_stop_stream(sc, sc->disp, true, main_audio);
     os_atomic_set_long(&sc->window_width, 0);
-    os_atomic_set_long(&sc->window_height, 0);
+    os_atomic_set_long(&sc->window_output_height, 0);
+    sc->window_top_crop = 0;
     @synchronized (sc->capture_delegate) {
         [sc->audio_disp release];
         sc->audio_disp = nil;
@@ -61,6 +62,9 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_destroy(void *data)
     [sc->capture_delegate release];
     dispatch_release(sc->capture_queue);
     [sc->application_id release];
+    [sc->window_bundle_id release];
+    [sc->window_owner_name release];
+    [sc->window_title release];
 
     pthread_mutex_destroy(&sc->mutex);
     bfree(sc);
@@ -177,14 +181,37 @@ static void configure_window_resolution(struct screen_capture *sc, SCContentFilt
                pixels.width, pixels.height);
 }
 
+API_AVAILABLE(macos(12.5)) static void read_window_identity(struct screen_capture *sc, obs_data_t *settings)
+{
+    [sc->window_bundle_id release];
+    [sc->window_owner_name release];
+    [sc->window_title release];
+    sc->window_bundle_id = [[NSString alloc] initWithUTF8String:obs_data_get_string(settings, "window_bundle_id")];
+    const char *owner = obs_data_get_string(settings, "window_owner_name");
+    const char *title = obs_data_get_string(settings, "window_title");
+    sc->window_owner_name = [[NSString alloc] initWithUTF8String:obs_data_has_user_value(settings, "window_owner_name") ? owner
+                                                      : obs_data_get_string(settings, "owner_name")];
+    sc->window_title = [[NSString alloc] initWithUTF8String:obs_data_has_user_value(settings, "window_title") ? title
+                                                 : obs_data_get_string(settings, "window_name")];
+}
+
+API_AVAILABLE(macos(12.5)) static void save_window_identity(struct screen_capture *sc, SCWindow *window)
+{
+    obs_data_t *settings = obs_source_get_settings(sc->source);
+    obs_data_set_int(settings, "window", window.windowID);
+    obs_data_set_string(settings, "window_bundle_id", (window.owningApplication.bundleIdentifier ?: @"").UTF8String);
+    obs_data_set_string(settings, "window_owner_name", (window.owningApplication.applicationName ?: @"").UTF8String);
+    obs_data_set_string(settings, "window_title", (window.title ?: @"").UTF8String);
+    read_window_identity(sc, settings);
+    obs_data_release(settings);
+}
+
 API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture *sc)
 {
-    SCContentFilter *content_filter;
+    SCContentFilter *content_filter = nil;
     CGDirectDisplayID refresh_display = sc->capture_type == ScreenCaptureWindowStream ? 0 : sc->display;
-    if (sc->capture_failed) {
-        sc->capture_failed = false;
-        obs_source_update_properties(sc->source);
-    }
+    os_atomic_set_bool(&sc->capture_failed, false);
+    sc->target_application_pid = 0;
 
     sc->frame = CGRectZero;
     sc->stream_properties = [[SCStreamConfiguration alloc] init];
@@ -241,45 +268,38 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
             set_display_mode(sc, target_display);
         } break;
         case ScreenCaptureWindowStream: {
-            SCWindow *target_window = nil;
-            if (sc->window != kCGNullWindowID) {
-                for (SCWindow *window in sc->shareable_content.windows) {
-                    if (window.windowID == sc->window) {
-                        target_window = window;
-                        break;
-                    }
-                }
+            SCWindow *target_window = screen_capture_match_window(sc->shareable_content.windows, sc->window,
+                                                                       sc->window_bundle_id, sc->window_owner_name,
+                                                                       sc->window_title);
+            if (!target_window)
+                goto missing_target;
+
+            if (target_window.windowID != sc->window) {
+                MACCAP_LOG(LOG_INFO, "Reconnected window '%s' (%s): old ID %u -> new ID %u",
+                           (target_window.title ?: @"").UTF8String,
+                           (target_window.owningApplication.applicationName ?: @"").UTF8String, sc->window,
+                           target_window.windowID);
+                sc->window = target_window.windowID;
             }
-            if (target_window == nil) {
-                MACCAP_ERR("init_screen_stream: Invalid target window ID:  %u\n", sc->window);
-                os_sem_post(sc->shareable_content_available);
-                sc->disp = NULL;
-                return true;
-            } else {
-                content_filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target_window];
+            save_window_identity(sc, target_window);
+            content_filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target_window];
 
-                CGRect bounds = target_window.frame;
-                CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
-                uint32_t matching_displays = 0;
-                if (CGGetDisplaysWithPoint(center, 1, &refresh_display, &matching_displays) != kCGErrorSuccess ||
-                    !matching_displays)
-                    refresh_display = 0;
+            CGRect bounds = target_window.frame;
+            CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+            uint32_t matching_displays = 0;
+            if (CGGetDisplaysWithPoint(center, 1, &refresh_display, &matching_displays) != kCGErrorSuccess ||
+                !matching_displays)
+                refresh_display = 0;
 
-                configure_window_resolution(sc, content_filter, bounds, refresh_display);
+            configure_window_resolution(sc, content_filter, bounds, refresh_display);
 
-                if (@available(macOS 14.2, *)) {
-                    [sc->stream_properties setIncludeChildWindows:YES];
-                }
-            }
+            if (@available(macOS 14.2, *))
+                [sc->stream_properties setIncludeChildWindows:YES];
         } break;
         case ScreenCaptureApplicationStream: {
             SCDisplay *target_display = get_target_display();
-            if (target_display == nil) {
-                MACCAP_ERR("init_screen_stream: Invalid target display ID:  %u\n", sc->display);
-                os_sem_post(sc->shareable_content_available);
-                sc->disp = NULL;
-                return true;
-            }
+            if (!target_display)
+                goto missing_target;
             SCRunningApplication *target_application = nil;
             for (SCRunningApplication *application in sc->shareable_content.applications) {
                 if ([application.bundleIdentifier isEqualToString:sc->application_id]) {
@@ -287,17 +307,14 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
                     break;
                 }
             }
-            NSArray *target_application_array = [[NSArray alloc] initWithObjects:target_application, nil];
-            NSArray *empty_array = [[NSArray alloc] init];
+            if (!target_application)
+                goto missing_target;
+            sc->target_application_pid = target_application.processID;
             content_filter = [[SCContentFilter alloc] initWithDisplay:target_display
-                                                includingApplications:target_application_array
-                                                     exceptingWindows:empty_array];
-            if (@available(macOS 14.2, *)) {
+                                                includingApplications:@[target_application]
+                                                     exceptingWindows:@[]];
+            if (@available(macOS 14.2, *))
                 content_filter.includeMenuBar = YES;
-            }
-
-            [target_application_array release];
-            [empty_array release];
 
             set_display_mode(sc, target_display);
         } break;
@@ -329,13 +346,22 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
     sc->disp = [[SCStream alloc] initWithFilter:content_filter configuration:sc->stream_properties
                                        delegate:sc->capture_delegate];
     [content_filter release];
-    if (!screen_capture_start_stream(sc, sc->disp, true, main_audio))
-        return false;
+    if (!screen_capture_start_stream(sc, sc->disp, true, main_audio)) {
+        if (sc->capture_type == ScreenCaptureDisplayStream)
+            return false;
+        os_atomic_set_bool(&sc->capture_failed, true);
+        return true;
+    }
 
     if (@available(macOS 13.0, *)) {
         if (window_desktop_audio && !start_window_desktop_audio(sc))
             MACCAP_LOG(LOG_WARNING, "Window video started, but desktop audio could not be started");
     }
+    return true;
+
+missing_target:
+    os_sem_post(sc->shareable_content_available);
+    os_atomic_set_bool(&sc->capture_failed, true);
     return true;
 }
 
@@ -377,6 +403,22 @@ API_AVAILABLE(macos(12.5)) static void configure_window_effects(struct screen_ca
     sc->corner_effect = load_window_corner_effect(rectangle);
 }
 
+static void update_window_output_size(struct screen_capture *sc)
+{
+    CGSize points;
+    pthread_mutex_lock(&sc->mutex);
+    points = sc->window_points;
+    pthread_mutex_unlock(&sc->mutex);
+    uint32_t width = gs_texture_get_width(sc->tex);
+    uint32_t height = gs_texture_get_height(sc->tex);
+    uint32_t output_height = height;
+    sc->window_top_crop = 0;
+    if (sc->corner_effect)
+        output_height = window_effective_output_height(&sc->corner, width, height, points, &sc->window_top_crop);
+    os_atomic_set_long(&sc->window_width, (long) width);
+    os_atomic_set_long(&sc->window_output_height, (long) output_height);
+}
+
 static void draw_window_corners(struct screen_capture *sc)
 {
     gs_effect_t *effect = sc->corner_effect;
@@ -385,7 +427,9 @@ static void draw_window_corners(struct screen_capture *sc)
     if (!width || !height)
         return;
 
-    uint32_t output_height = window_corner_output_height(&sc->corner, height);
+    uint32_t output_height = (uint32_t) os_atomic_load_long(&sc->window_output_height);
+    if (!output_height)
+        return;
     struct vec2 size;
     struct vec2 uv_to_pixel;
     struct vec3 fill;
@@ -403,6 +447,9 @@ static void draw_window_corners(struct screen_capture *sc)
     gs_effect_set_vec2(gs_effect_get_param_by_name(effect, "uv_to_pixel"), &uv_to_pixel);
     gs_effect_set_vec3(gs_effect_get_param_by_name(effect, "fill_color"), &fill);
     gs_effect_set_float(gs_effect_get_param_by_name(effect, "visible_ratio"), (float) output_height / (float) height);
+    gs_effect_set_float(gs_effect_get_param_by_name(effect, "top_crop_ratio"),
+                        (float) sc->window_top_crop / (float) height);
+    gs_effect_set_int(gs_effect_get_param_by_name(effect, "top_cropped"), sc->window_top_crop > 0);
     gs_effect_set_float(gs_effect_get_param_by_name(effect, "corner_radius"), (float) sc->corner.radius);
     gs_effect_set_int(gs_effect_get_param_by_name(effect, "corner_mode"), (int) sc->corner.mode);
     while (gs_effect_loop(effect, "DrawWindow"))
@@ -419,6 +466,7 @@ API_AVAILABLE(macos(12.5)) static void *sck_video_capture_create(obs_data_t *set
     sc->show_empty_names = obs_data_get_bool(settings, "show_empty_names");
     sc->show_hidden_windows = obs_data_get_bool(settings, "show_hidden_windows");
     sc->window = (CGWindowID) obs_data_get_int(settings, "window");
+    read_window_identity(sc, settings);
     sc->capture_type = (unsigned int) obs_data_get_int(settings, "type");
     sc->audio_only = false;
     sc->corner = window_corner_read(settings);
@@ -458,9 +506,96 @@ fail:
     return NULL;
 }
 
+API_AVAILABLE(macos(12.5)) static void schedule_capture_reconnect(struct screen_capture *sc)
+{
+    uint64_t now = os_gettime_ns();
+    if (now - sc->last_reconnect_attempt_ns < 1500 * NSEC_PER_MSEC ||
+        os_atomic_load_bool(&sc->reconnect_pending) || !obs_source_showing(sc->source))
+        return;
+    sc->last_reconnect_attempt_ns = now;
+
+    obs_enter_graphics();
+    ScreenCaptureStreamType type = sc->capture_type;
+    CGWindowID window_id = sc->window;
+    pid_t application_pid = sc->target_application_pid;
+    bool failed = os_atomic_load_bool(&sc->capture_failed) || !sc->disp;
+    BOOL on_screen_only = !sc->show_hidden_windows;
+    NSString *application = [[sc->application_id copy] autorelease];
+    bool configured = type == ScreenCaptureWindowStream
+        ? (window_id != kCGNullWindowID || sc->window_bundle_id.length || sc->window_owner_name.length)
+        : (type == ScreenCaptureApplicationStream && application.length);
+    obs_leave_graphics();
+    if (!configured)
+        return;
+
+    obs_source_t *source = obs_source_get_ref(sc->source);
+    if (!source)
+        return;
+
+    os_atomic_set_bool(&sc->reconnect_pending, true);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            bool target_lost = false;
+            if (!failed && type == ScreenCaptureWindowStream) {
+                CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window_id);
+                target_lost = !windows || CFArrayGetCount(windows) == 0;
+                if (windows)
+                    CFRelease(windows);
+            } else if (!failed) {
+                NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:
+                                                                     application_pid];
+                target_lost = ![running.bundleIdentifier isEqualToString:application];
+            }
+
+            if (!failed && !target_lost) {
+                os_atomic_set_bool(&sc->reconnect_pending, false);
+                obs_source_release(source);
+                return;
+            }
+
+            [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:on_screen_only
+                completionHandler:^(SCShareableContent *content, NSError *error) {
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                        @autoreleasepool {
+                            bool reconfigured = false;
+                            obs_enter_graphics();
+                            bool same_target = sc->capture_type == type &&
+                                (type == ScreenCaptureWindowStream ? sc->window == window_id
+                                                                  : [sc->application_id isEqualToString:application]);
+                            if (same_target && (os_atomic_load_bool(&sc->capture_failed) || !sc->disp ||
+                                                (target_lost && sc->target_application_pid == application_pid))) {
+                                if (!error && content) {
+                                    destroy_screen_stream(sc);
+                                    os_sem_wait(sc->shareable_content_available);
+                                    [sc->shareable_content release];
+                                    sc->shareable_content = [content retain];
+                                    os_sem_post(sc->shareable_content_available);
+                                    if (!init_screen_stream(sc))
+                                        os_atomic_set_bool(&sc->capture_failed, true);
+                                } else {
+                                    os_atomic_set_bool(&sc->capture_failed, true);
+                                }
+                                reconfigured = !os_atomic_load_bool(&sc->capture_failed);
+                            }
+                            obs_leave_graphics();
+                            if (reconfigured)
+                                obs_source_update_properties(source);
+                            os_atomic_set_bool(&sc->reconnect_pending, false);
+                            obs_source_release(source);
+                        }
+                    });
+                }];
+        }
+    });
+}
+
 API_AVAILABLE(macos(12.5)) static void sck_video_capture_tick(void *data, float seconds __unused)
 {
     struct screen_capture *sc = data;
+
+    @autoreleasepool {
+        schedule_capture_reconnect(sc);
+    }
 
     if (pthread_mutex_lock(&sc->mutex))
         return;
@@ -491,10 +626,8 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_tick(void *data, float 
         sc->tex = mac_iosurface_copy_take(&sc->snapshot, surface);
     }
 
-    if (sc->tex && sc->capture_type == ScreenCaptureWindowStream) {
-        os_atomic_set_long(&sc->window_width, (long) gs_texture_get_width(sc->tex));
-        os_atomic_set_long(&sc->window_height, (long) gs_texture_get_height(sc->tex));
-    }
+    if (sc->tex && sc->capture_type == ScreenCaptureWindowStream)
+        update_window_output_size(sc);
     obs_leave_graphics();
 }
 
@@ -509,7 +642,7 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_render(void *data, gs_e
     gs_enable_framebuffer_srgb(true);
 
     if (sc->capture_type == ScreenCaptureWindowStream && sc->corner_effect &&
-        sc->corner.mode != WINDOW_CORNER_ORIGINAL) {
+        (sc->corner.mode != WINDOW_CORNER_ORIGINAL || sc->window_top_crop > 0)) {
         draw_window_corners(sc);
     } else {
         gs_eparam_t *param = gs_effect_get_param_by_name(sc->effect, "image");
@@ -545,15 +678,9 @@ API_AVAILABLE(macos(12.5)) static uint32_t sck_video_capture_getheight(void *dat
 {
     struct screen_capture *sc = data;
 
-    uint32_t height = (uint32_t) sc->frame.size.height;
-    if (sc->capture_type == ScreenCaptureWindowStream) {
-        long texture_height = os_atomic_load_long(&sc->window_height);
-        if (texture_height > 0)
-            height = (uint32_t) texture_height;
-        if (sc->corner_effect)
-            return window_corner_output_height(&sc->corner, height);
-    }
-    return height;
+    if (sc->capture_type == ScreenCaptureWindowStream)
+        return (uint32_t) os_atomic_load_long(&sc->window_output_height);
+    return (uint32_t) sc->frame.size.height;
 }
 
 static void sck_video_capture_defaults(obs_data_t *settings)
@@ -593,22 +720,25 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_update(void *data, obs_
     if (@available(macOS 13.0, *))
         capture_audio = obs_data_get_bool(settings, "capture_audio");
     bool window_audio_app_only = obs_data_get_bool(settings, "window_audio_app_only");
-    sc->corner = window_corner_read(settings);
+    struct window_corner_settings corner = window_corner_read(settings);
     ScreenCaptureFramePacing frame_pacing = screen_frame_pacing(settings);
     WindowResolutionMode resolution_mode = window_resolution_mode(settings);
 
-    if (!sc->capture_failed && capture_type == sc->capture_type && sc->display == display &&
+    obs_enter_graphics();
+    sc->corner = corner;
+    if (!os_atomic_load_bool(&sc->capture_failed) && capture_type == sc->capture_type && sc->display == display &&
         sc->window == window_id && [application_id isEqualToString:sc->application_id] &&
         sc->hide_cursor == !show_cursor && sc->hide_obs == hide_obs && sc->capture_audio == capture_audio &&
         sc->window_audio_app_only == window_audio_app_only && sc->frame_pacing == frame_pacing &&
         (capture_type != ScreenCaptureWindowStream || sc->resolution_mode == resolution_mode) &&
         sc->show_empty_names == show_empty_names &&
         sc->show_hidden_windows == show_hidden_windows) {
+        if (sc->tex && sc->capture_type == ScreenCaptureWindowStream)
+            update_window_output_size(sc);
+        obs_leave_graphics();
         [application_id release];
         return;
     }
-
-    obs_enter_graphics();
 
     destroy_screen_stream(sc);
     bool changed_texture_target = (sc->frame_pacing == ScreenCaptureLegacyZeroCopy) !=
@@ -619,7 +749,13 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_update(void *data, obs_
         configure_window_effects(sc);
     sc->capture_type = capture_type;
     sc->display = display;
+    if (sc->window != window_id || window_id == kCGNullWindowID) {
+        obs_data_set_string(settings, "window_bundle_id", "");
+        obs_data_set_string(settings, "window_owner_name", "");
+        obs_data_set_string(settings, "window_title", "");
+    }
     sc->window = window_id;
+    read_window_identity(sc, settings);
     sc->capture_audio = capture_audio;
     sc->window_audio_app_only = window_audio_app_only;
     obs_source_set_audio_active(sc->source, capture_audio);
@@ -631,7 +767,7 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_update(void *data, obs_
     sc->show_hidden_windows = show_hidden_windows;
     screen_capture_build_content_list(sc, capture_type == ScreenCaptureDisplayStream);
     if (!init_screen_stream(sc))
-        sc->capture_failed = true;
+        os_atomic_set_bool(&sc->capture_failed, true);
 
     obs_leave_graphics();
 }
@@ -668,7 +804,7 @@ static bool content_settings_changed(void *data, obs_properties_t *props, obs_pr
     obs_property_set_visible(obs_properties_get(props, "window_resolution_mode"),
                              capture_type_id == ScreenCaptureWindowStream);
     window_corner_set_visibility(props, capture_type_id == ScreenCaptureWindowStream,
-                                 window_corner_read(settings).mode);
+                                 window_corner_read(settings));
 
     if (sc->capture_type != capture_type_id) {
         switch (capture_type_id) {
@@ -728,16 +864,18 @@ API_AVAILABLE(macos(12.5))
 static bool reactivate_capture(obs_properties_t *props __unused, obs_property_t *property, void *data)
 {
     struct screen_capture *sc = data;
-    if (!sc->capture_failed) {
+    if (!os_atomic_load_bool(&sc->capture_failed)) {
         MACCAP_LOG(LOG_WARNING, "Tried to reactivate capture that hadn't failed.");
         return false;
     }
 
     obs_enter_graphics();
     destroy_screen_stream(sc);
-    sc->capture_failed = !init_screen_stream(sc);
+    screen_capture_build_content_list(sc, sc->capture_type == ScreenCaptureDisplayStream);
+    if (!init_screen_stream(sc))
+        os_atomic_set_bool(&sc->capture_failed, true);
     obs_leave_graphics();
-    obs_property_set_enabled(property, sc->capture_failed);
+    obs_property_set_enabled(property, os_atomic_load_bool(&sc->capture_failed));
     return true;
 }
 
@@ -774,7 +912,7 @@ API_AVAILABLE(macos(12.5)) static obs_properties_t *sck_video_capture_properties
     obs_property_t *hide_obs = obs_properties_add_bool(props, "hide_obs", obs_module_text("DisplayCapture.HideOBS"));
     obs_property_t *reactivate =
         obs_properties_add_button2(props, "reactivate_capture", obs_module_text("SCK.Restart"), reactivate_capture, sc);
-    obs_property_set_enabled(reactivate, sc && sc->capture_failed);
+    obs_property_set_enabled(reactivate, sc && os_atomic_load_bool(&sc->capture_failed));
 
     obs_property_t *pacing = obs_properties_add_list(props, "frame_pacing_mode", obs_module_text("FramePacing.Mode"),
                                                       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -794,7 +932,7 @@ API_AVAILABLE(macos(12.5)) static obs_properties_t *sck_video_capture_properties
 
     window_corner_add_properties(props, sc && sc->capture_type == ScreenCaptureWindowStream);
     if (sc)
-        window_corner_set_visibility(props, sc->capture_type == ScreenCaptureWindowStream, sc->corner.mode);
+        window_corner_set_visibility(props, sc->capture_type == ScreenCaptureWindowStream, sc->corner);
 
     if (sc) {
         obs_property_set_modified_callback2(capture_type, content_settings_changed, sc);

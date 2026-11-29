@@ -83,8 +83,29 @@ bool mac_ca_tap_process_is_playing(AudioObjectID process)
     return AudioObjectGetPropertyData(process, &address, 0, NULL, &size, &running) == noErr && running != 0;
 }
 
+bool mac_ca_get_default_output_format(AudioDeviceID *device, Float64 *sample_rate)
+{
+    AudioObjectPropertyAddress address = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal,
+                                          kAudioObjectPropertyElementMain};
+    UInt32 size = sizeof(*device);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, device) != noErr ||
+        *device == kAudioObjectUnknown)
+        return false;
+
+    address.mSelector = kAudioDevicePropertyNominalSampleRate;
+    size = sizeof(*sample_rate);
+    return AudioObjectGetPropertyData(*device, &address, 0, NULL, &size, sample_rate) == noErr;
+}
+
 void mac_ca_tap_destroy(struct mac_ca_tap *tap)
 {
+    if (tap->exclusion_timer) {
+        dispatch_source_cancel(tap->exclusion_timer);
+        dispatch_sync(tap->exclusion_queue, ^{});
+        dispatch_release(tap->exclusion_timer);
+        dispatch_release(tap->exclusion_queue);
+    }
+
     if (@available(macOS 14.2, *)) {
         if (tap->device != kAudioObjectUnknown)
             AudioHardwareDestroyAggregateDevice(tap->device);
@@ -138,6 +159,34 @@ static bool create_tap(struct mac_ca_tap *tap, CATapDescription *description)
     return true;
 }
 
+API_AVAILABLE(macos(14.2))
+static void track_desktop_exclusion(struct mac_ca_tap *tap, CATapDescription *description, AudioObjectID initial_id)
+{
+    AudioObjectID tap_id = tap->id;
+    __block AudioObjectID excluded_id = initial_id;
+    tap->exclusion_queue = dispatch_queue_create("org.obsproject.desktop-tap-exclusion", DISPATCH_QUEUE_SERIAL);
+    tap->exclusion_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, tap->exclusion_queue);
+    dispatch_source_set_timer(tap->exclusion_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                              NSEC_PER_SEC, NSEC_PER_SEC / 5);
+    dispatch_source_set_event_handler(tap->exclusion_timer, ^{
+        @autoreleasepool {
+            AudioObjectID own_id = mac_ca_tap_process_id(getpid());
+            if (own_id == kAudioObjectUnknown || own_id == excluded_id)
+                return;
+
+            AudioObjectPropertyAddress address = {kAudioTapPropertyDescription, kAudioObjectPropertyScopeGlobal,
+                                                  kAudioObjectPropertyElementMain};
+            description.processes = @[@(own_id)];
+            CATapDescription *updated = description;
+            if (AudioObjectSetPropertyData(tap_id, &address, 0, NULL, sizeof(updated), &updated) == noErr) {
+                excluded_id = own_id;
+                blog(LOG_INFO, "[mac-capture] Updated desktop tap to exclude OBS audio process %u", own_id);
+            }
+        }
+    });
+    dispatch_resume(tap->exclusion_timer);
+}
+
 bool mac_ca_tap_create_desktop(struct mac_ca_tap *tap, const char *device_uid)
 {
     if (@available(macOS 14.2, *)) {
@@ -150,6 +199,8 @@ bool mac_ca_tap_create_desktop(struct mac_ca_tap *tap, const char *device_uid)
                     : [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excluded];
             description.muteBehavior = CATapUnmuted;
             bool result = create_tap(tap, description);
+            if (result)
+                track_desktop_exclusion(tap, description, self);
             [description release];
             return result;
         }

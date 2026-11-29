@@ -766,10 +766,13 @@ void OBSBasic::InitBasicConfigDefaults2()
 	bool oldEncDefaults = config_get_bool(App()->GetUserConfig(), "General", "Pre23Defaults");
 	bool useNV = EncoderAvailable("ffmpeg_nvenc") && !oldEncDefaults;
 
-	config_set_default_string(activeConfiguration, "SimpleOutput", "StreamEncoder",
-				  useNV ? SIMPLE_ENCODER_NVENC : SIMPLE_ENCODER_X264);
-	config_set_default_string(activeConfiguration, "SimpleOutput", "RecEncoder",
-				  useNV ? SIMPLE_ENCODER_NVENC : SIMPLE_ENCODER_X264);
+	const char *videoEncoder = useNV ? SIMPLE_ENCODER_NVENC : SIMPLE_ENCODER_X264;
+#ifdef __APPLE__
+	if (EncoderAvailable("com.apple.videotoolbox.videoencoder.ave.avc"))
+		videoEncoder = SIMPLE_ENCODER_APPLE_H264;
+#endif
+	config_set_default_string(activeConfiguration, "SimpleOutput", "StreamEncoder", videoEncoder);
+	config_set_default_string(activeConfiguration, "SimpleOutput", "RecEncoder", videoEncoder);
 
 	const char *aac_default = "ffmpeg_aac";
 	if (EncoderAvailable("CoreAudio_AAC")) {

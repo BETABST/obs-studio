@@ -29,16 +29,31 @@ struct window_capture {
     os_event_t *stop_event;
 };
 
-static CGImageRef get_image(struct window_capture *wc, CGWindowImageOption option)
+static CGImageRef get_image(struct window_capture *wc, CGWindowImageOption option, CGSize *points)
 {
-    NSArray *arr = (NSArray *) CGWindowListCreate(kCGWindowListOptionIncludingWindow, wc->window.window_id);
-    [arr autorelease];
+    pthread_mutex_lock(&wc->window.name_lock);
+    CGWindowID window_id = wc->window.window_id;
+    pthread_mutex_unlock(&wc->window.name_lock);
+    NSArray *windows = [(NSArray *) CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window_id)
+        autorelease];
+    if (!windows.count) {
+        obs_data_t *settings = obs_source_get_settings(wc->source);
+        bool found = find_window(&wc->window, settings, false);
+        obs_data_release(settings);
+        if (!found)
+            return NULL;
+        pthread_mutex_lock(&wc->window.name_lock);
+        window_id = wc->window.window_id;
+        pthread_mutex_unlock(&wc->window.name_lock);
+        windows = [(NSArray *) CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window_id) autorelease];
+    }
 
-    if (!arr.count && !find_window(&wc->window, NULL, false))
-        return NULL;
+    CGRect bounds;
+    NSDictionary *dict = windows.firstObject[(NSString *) kCGWindowBounds];
+    if (dict && CGRectMakeWithDictionaryRepresentation((CFDictionaryRef) dict, &bounds))
+        *points = bounds.size;
 
-    return CGWindowListCreateImage(CGRectNull, kCGWindowListOptionIncludingWindow, wc->window.window_id,
-                                   option);
+    return CGWindowListCreateImage(CGRectNull, kCGWindowListOptionIncludingWindow, window_id, option);
 }
 
 static inline void capture_frame(struct window_capture *wc)
@@ -48,7 +63,10 @@ static inline void capture_frame(struct window_capture *wc)
     struct window_corner_settings corner = wc->corner;
     CGWindowImageOption option = wc->image_option;
     pthread_mutex_unlock(&wc->settings_lock);
-    CGImageRef img = get_image(wc, option);
+    CGSize points = CGSizeZero;
+    if (corner.titlebar_mode != WINDOW_TITLEBAR_CROP_NONE)
+        option |= kCGWindowImageBoundsIgnoreFraming;
+    CGImageRef img = get_image(wc, option, &points);
     if (!img)
         return;
 
@@ -71,20 +89,24 @@ static inline void capture_frame(struct window_capture *wc)
         return;
     }
 
+    uint32_t top_crop = 0;
+    uint32_t output_height = window_effective_output_height(&corner, (uint32_t) width, (uint32_t) height,
+                                                            points, &top_crop);
     uint8_t *pixels = (uint8_t *) CFDataGetBytePtr(data);
     if (corner.mode == WINDOW_CORNER_BOTTOM || corner.mode == WINDOW_CORNER_ALL ||
         corner.mode == WINDOW_CORNER_SOLID) {
         da_resize(wc->buffer, stride * height);
         memcpy(wc->buffer.array, pixels, stride * height);
         pixels = wc->buffer.array;
-        window_corner_fill_bgra(&corner, pixels, (uint32_t) width, (uint32_t) height, (uint32_t) stride);
+        window_corner_fill_bgra(&corner, pixels, (uint32_t) width, (uint32_t) height, (uint32_t) stride,
+                                top_crop > 0);
     }
 
     struct obs_source_frame frame = {
         .format = VIDEO_FORMAT_BGRA,
         .width = (uint32_t) width,
-        .height = window_corner_output_height(&corner, (uint32_t) height),
-        .data[0] = pixels,
+        .height = output_height,
+        .data[0] = pixels + (size_t) top_crop * stride,
         .linesize[0] = (uint32_t) stride,
         .timestamp = ts,
     };
@@ -181,9 +203,9 @@ static obs_properties_t *window_capture_properties(void *data)
     window_corner_add_properties(props, true);
     if (wc) {
         pthread_mutex_lock(&wc->settings_lock);
-        enum window_corner_mode mode = wc->corner.mode;
+        struct window_corner_settings corner = wc->corner;
         pthread_mutex_unlock(&wc->settings_lock);
-        window_corner_set_visibility(props, true, mode);
+        window_corner_set_visibility(props, true, corner);
     }
 
     return props;

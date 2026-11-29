@@ -103,7 +103,8 @@ vector<string> GetPreferredLocales()
 
 bool IsAlwaysOnTop(QWidget *window)
 {
-    return (window->windowFlags() & Qt::WindowStaysOnTopHint) != 0;
+    NSView *view = (__bridge NSView *) reinterpret_cast<void *>(window->winId());
+    return view.window.level > NSNormalWindowLevel;
 }
 
 void disableColorSpaceConversion(QWidget *window)
@@ -114,20 +115,8 @@ void disableColorSpaceConversion(QWidget *window)
 
 void SetAlwaysOnTop(QWidget *window, bool enable)
 {
-    Qt::WindowFlags flags = window->windowFlags();
-
-    if (enable) {
-        NSView *view = (__bridge NSView *) reinterpret_cast<void *>(window->winId());
-
-        [[view window] setLevel:NSScreenSaverWindowLevel];
-
-        flags |= Qt::WindowStaysOnTopHint;
-    } else {
-        flags &= ~Qt::WindowStaysOnTopHint;
-    }
-
-    window->setWindowFlags(flags);
-    window->show();
+    NSView *view = (__bridge NSView *) reinterpret_cast<void *>(window->winId());
+    [view.window setLevel:enable ? NSFloatingWindowLevel : NSNormalWindowLevel];
 }
 
 bool SetDisplayAffinitySupported(void)

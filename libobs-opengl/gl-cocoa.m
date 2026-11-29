@@ -463,53 +463,49 @@ void gl_getclientsize(const struct gs_swap_chain *swap, uint32_t *width, uint32_
         *height = swap->info.cy;
 }
 
+static bool iosurface_formats(OSType format, enum gs_color_format *gs_format, GLenum *color_format,
+                              GLenum *internal_format, GLenum *texture_type)
+{
+    switch (format) {
+        case kCVPixelFormatType_ARGB2101010LEPacked:
+            *gs_format = GS_R10G10B10A2;
+            *color_format = GL_BGRA;
+            *texture_type = GL_UNSIGNED_INT_2_10_10_10_REV;
+            break;
+        // Older Syphon senders report format 0 for their BGRA surfaces.
+        case 0:
+        case kCVPixelFormatType_32BGRA:
+            *gs_format = GS_BGRA;
+            *color_format = convert_gs_format(GS_BGRA);
+            *texture_type = GL_UNSIGNED_INT_8_8_8_8_REV;
+            break;
+        case kCVPixelFormatType_64RGBAHalf:
+            *gs_format = GS_RGBA16F;
+            *color_format = GL_RGBA;
+            *internal_format = GL_RGBA_FLOAT16_APPLE;
+            *texture_type = GL_HALF_APPLE;
+            return true;
+        default:
+            blog(LOG_ERROR, "Unexpected IOSurface pixel format: %#x", format);
+            return false;
+    }
+
+    *internal_format = convert_gs_internal_format(*gs_format);
+    return true;
+}
+
 gs_texture_t *device_texture_create_from_iosurface(gs_device_t *device, void *iosurf)
 {
     IOSurfaceRef ref = (IOSurfaceRef) iosurf;
     struct gs_texture_2d *tex = bzalloc(sizeof(struct gs_texture_2d));
-
-    OSType pixelFormat = IOSurfaceGetPixelFormat(ref);
-
-    GLenum color_format = 0;
-    GLenum internal_format = 0;
-    GLenum texture_type = 0;
-
-    switch (pixelFormat) {
-        case kCVPixelFormatType_ARGB2101010LEPacked: {
-            color_format = GL_BGRA;
-            internal_format = convert_gs_internal_format(GS_R10G10B10A2);
-            texture_type = GL_UNSIGNED_INT_2_10_10_10_REV;
-
-            break;
-        }
-            /* Versions of Syphon before 2dc6d31 provide IOSurfaces with pixel format 0.
-             * A pixel format of 0 means they are invalid, but in practice the IOSurfaces provided by Syphon are always
-             * 32BGRA. Historically, OBS had a bug that accidentally treated any invalid surface as 32BGRA, so those
-             * invalid surfaces were never noticed. To keep Syphon working, we need to keep this (wrong) behavior.
-             * This is suboptimal as IOSurfaces that are actually invalid (possibly coming from somewhere else) also
-             * get treated as valid 32BGRA, but it is how it is. */
-        case 0:
-        case kCVPixelFormatType_32BGRA: {
-            color_format = convert_gs_format(GS_BGRA);
-            internal_format = convert_gs_internal_format(GS_BGRA);
-            texture_type = GL_UNSIGNED_INT_8_8_8_8_REV;
-            break;
-        }
-        case kCVPixelFormatType_64RGBAHalf: {
-            color_format = GL_RGBA;
-            internal_format = GL_RGBA_FLOAT16_APPLE;
-            texture_type = GL_HALF_APPLE;
-            break;
-        }
-        default:
-            blog(LOG_ERROR, "Unexpected pixel format: %d (%c%c%c%c)", pixelFormat, pixelFormat >> 24, pixelFormat >> 16,
-                 pixelFormat >> 8, pixelFormat);
-            goto fail;
-    }
+    enum gs_color_format gs_format;
+    GLenum color_format, internal_format, texture_type;
+    if (!iosurface_formats(IOSurfaceGetPixelFormat(ref), &gs_format, &color_format, &internal_format, &texture_type))
+        goto fail;
 
     tex->base.device = device;
     tex->base.type = GS_TEXTURE_2D;
-    tex->base.format = color_format;
+    tex->base.format = gs_format;
     tex->base.levels = 1;
     tex->base.gl_format = color_format;
     tex->base.gl_internal_format = internal_format;
@@ -580,31 +576,20 @@ bool gs_texture_rebind_iosurface(gs_texture_t *texture, void *iosurf)
     struct gs_texture_2d *tex = (struct gs_texture_2d *) texture;
     IOSurfaceRef ref = (IOSurfaceRef) iosurf;
 
-    OSType pixelFormat = IOSurfaceGetPixelFormat(ref);
+    enum gs_color_format gs_format;
+    GLenum color_format, internal_format, texture_type;
+    if (!iosurface_formats(IOSurfaceGetPixelFormat(ref), &gs_format, &color_format, &internal_format, &texture_type))
+        return false;
 
-    switch (pixelFormat) {
-        case kCVPixelFormatType_ARGB2101010LEPacked:
-        case kCVPixelFormatType_32BGRA:
-        case kCVPixelFormatType_64RGBAHalf:
-            break;
-        case 0:
-            blog(LOG_ERROR, "Invalid IOSurface Buffer");
-            return false;
-        default:
-            blog(LOG_ERROR, "Unexpected pixel format: %d (%c%c%c%c)", pixelFormat, pixelFormat >> 24, pixelFormat >> 16,
-                 pixelFormat >> 8, pixelFormat);
-            return false;
-    }
-
-    tex->width = (uint32_t) IOSurfaceGetWidth(ref);
-    tex->height = (uint32_t) IOSurfaceGetHeight(ref);
+    uint32_t width = (uint32_t) IOSurfaceGetWidth(ref);
+    uint32_t height = (uint32_t) IOSurfaceGetHeight(ref);
 
     if (!gl_bind_texture(tex->base.gl_target, tex->base.texture))
         return false;
 
     CGLError err = CGLTexImageIOSurface2D([[NSOpenGLContext currentContext] CGLContextObj], tex->base.gl_target,
-                                          tex->base.gl_internal_format, tex->width, tex->height, tex->base.gl_format,
-                                          tex->base.gl_type, ref, 0);
+                                          internal_format, width, height, color_format, texture_type, ref, 0);
+    bool unbound = gl_bind_texture(tex->base.gl_target, 0);
 
     if (err != kCGLNoError) {
         blog(LOG_ERROR,
@@ -616,8 +601,15 @@ bool gs_texture_rebind_iosurface(gs_texture_t *texture, void *iosurf)
         return false;
     }
 
-    if (!gl_bind_texture(tex->base.gl_target, 0))
+    if (!unbound)
         return false;
+
+    tex->base.format = gs_format;
+    tex->base.gl_format = color_format;
+    tex->base.gl_internal_format = internal_format;
+    tex->base.gl_type = texture_type;
+    tex->width = width;
+    tex->height = height;
 
     return true;
 }

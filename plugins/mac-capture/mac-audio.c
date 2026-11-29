@@ -35,6 +35,7 @@ struct coreaudio_data {
 	char *device_uid;
 	AudioUnit unit;
 	AudioDeviceID device_id;
+	AudioDeviceID physical_device_id;
 	struct mac_ca_tap tap;
 	bool fixed_tap;
 	AudioBufferList *buf_list;
@@ -500,7 +501,7 @@ static OSStatus add_listener(struct coreaudio_data *ca, UInt32 property)
 {
 	AudioObjectPropertyAddress addr = {property, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 
-	return AudioObjectAddPropertyListener(ca->device_id, &addr, notification_callback, ca);
+	return AudioObjectAddPropertyListener(ca->physical_device_id, &addr, notification_callback, ca);
 }
 
 static bool coreaudio_init_hooks(struct coreaudio_data *ca)
@@ -513,7 +514,7 @@ static bool coreaudio_init_hooks(struct coreaudio_data *ca)
 		if (!ca_success(stat, ca, "coreaudio_init_hooks", "set disconnect callback"))
 			return false;
 
-		stat = add_listener(ca, PROPERTY_FORMATS);
+		stat = add_listener(ca, ca->tap.id ? kAudioDevicePropertyNominalSampleRate : PROPERTY_FORMATS);
 		if (!ca_success(stat, ca, "coreaudio_init_hooks", "set format change callback"))
 			return false;
 
@@ -544,10 +545,10 @@ static void coreaudio_remove_hooks(struct coreaudio_data *ca)
 		AudioObjectPropertyAddress addr = {kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
 						   kAudioObjectPropertyElementMain};
 
-		AudioObjectRemovePropertyListener(ca->device_id, &addr, notification_callback, ca);
+		AudioObjectRemovePropertyListener(ca->physical_device_id, &addr, notification_callback, ca);
 
-		addr.mSelector = PROPERTY_FORMATS;
-		AudioObjectRemovePropertyListener(ca->device_id, &addr, notification_callback, ca);
+		addr.mSelector = ca->tap.id ? kAudioDevicePropertyNominalSampleRate : PROPERTY_FORMATS;
+		AudioObjectRemovePropertyListener(ca->physical_device_id, &addr, notification_callback, ca);
 
 		if (ca->default_device) {
 			addr.mSelector = ca->input ? kAudioHardwarePropertyDefaultInputDevice :
@@ -687,6 +688,7 @@ static bool coreaudio_init(struct coreaudio_data *ca)
 	if (!find_device_id_by_uid(ca) || !coreaudio_get_device_name(ca))
 		return false;
 
+	ca->physical_device_id = ca->device_id;
 	bool has_input = coreaudio_device_has_streams(ca->device_id, kAudioDevicePropertyScopeInput);
 	bool is_output = coreaudio_device_has_streams(ca->device_id, kAudioDevicePropertyScopeOutput);
 	bool use_tap = !ca->input && mac_ca_tap_supported() &&

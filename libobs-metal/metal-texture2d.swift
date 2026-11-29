@@ -224,8 +224,8 @@ public func device_copy_texture_region(
     }
 
     guard
-        destinationRegion.size.width - destinationRegion.origin.x > sourceRegion.size.width
-            && destinationRegion.size.height - destinationRegion.origin.y > sourceRegion.size.height
+        destinationRegion.size.width - destinationRegion.origin.x >= sourceRegion.size.width
+            && destinationRegion.size.height - destinationRegion.origin.y >= sourceRegion.size.height
     else {
         OBSLog(
             .error,
@@ -358,7 +358,7 @@ public func gs_texture_map(
 
     if texture.stageBuffer == nil
         || (texture.stageBuffer!.width != texture.texture.width
-            && texture.stageBuffer!.height != texture.texture.height)
+            || texture.stageBuffer!.height != texture.texture.height)
     {
         guard
             let buffer = MetalStageBuffer(

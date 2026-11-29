@@ -1,8 +1,12 @@
 #include "window-corner-fix.h"
 
+#include <math.h>
+
 #define CORNER_MODE "corner_fix_mode"
 #define CORNER_RADIUS "corner_fix_radius"
 #define CORNER_COLOR "corner_fill_color"
+#define TITLEBAR_MODE "titlebar_crop_mode"
+#define TITLEBAR_HEIGHT "titlebar_crop_height_pt"
 #define MIN_RADIUS 8
 #define MAX_RADIUS 80
 #define DEFAULT_RADIUS 36
@@ -13,31 +17,41 @@ void window_corner_defaults(obs_data_t *settings)
     obs_data_set_default_int(settings, CORNER_MODE, WINDOW_CORNER_BOTTOM);
     obs_data_set_default_int(settings, CORNER_RADIUS, DEFAULT_RADIUS);
     obs_data_set_default_int(settings, CORNER_COLOR, 0);
+    obs_data_set_default_int(settings, TITLEBAR_MODE, WINDOW_TITLEBAR_CROP_AUTO);
+    obs_data_set_default_int(settings, TITLEBAR_HEIGHT, 32);
 }
 
 struct window_corner_settings window_corner_read(obs_data_t *settings)
 {
     int64_t mode = obs_data_get_int(settings, CORNER_MODE);
     int64_t radius = obs_data_get_int(settings, CORNER_RADIUS);
+    int64_t titlebar_mode = obs_data_get_int(settings, TITLEBAR_MODE);
+    int64_t titlebar_height = obs_data_get_int(settings, TITLEBAR_HEIGHT);
 
     return (struct window_corner_settings) {
         .mode = mode >= WINDOW_CORNER_BOTTOM && mode <= WINDOW_CORNER_ORIGINAL ? (enum window_corner_mode) mode
                                                                              : WINDOW_CORNER_BOTTOM,
         .radius = (uint32_t) (radius < MIN_RADIUS ? MIN_RADIUS : (radius > MAX_RADIUS ? MAX_RADIUS : radius)),
         .color = (uint32_t) obs_data_get_int(settings, CORNER_COLOR),
+        .titlebar_mode = titlebar_mode >= WINDOW_TITLEBAR_CROP_AUTO && titlebar_mode <= WINDOW_TITLEBAR_CROP_NONE
+                            ? (enum window_titlebar_crop_mode) titlebar_mode : WINDOW_TITLEBAR_CROP_AUTO,
+        .titlebar_custom_pt = (uint32_t) (titlebar_height < 1 ? 1 : (titlebar_height > 120 ? 120 : titlebar_height)),
     };
 }
 
-void window_corner_set_visibility(obs_properties_t *props, bool visible, enum window_corner_mode mode)
+void window_corner_set_visibility(obs_properties_t *props, bool visible, struct window_corner_settings corner)
 {
     obs_property_set_visible(obs_properties_get(props, CORNER_MODE), visible);
-    obs_property_set_visible(obs_properties_get(props, CORNER_RADIUS), visible && mode <= WINDOW_CORNER_CROP);
-    obs_property_set_visible(obs_properties_get(props, CORNER_COLOR), visible && mode == WINDOW_CORNER_SOLID);
+    obs_property_set_visible(obs_properties_get(props, CORNER_RADIUS), visible && corner.mode <= WINDOW_CORNER_CROP);
+    obs_property_set_visible(obs_properties_get(props, CORNER_COLOR), visible && corner.mode == WINDOW_CORNER_SOLID);
+    obs_property_set_visible(obs_properties_get(props, TITLEBAR_MODE), visible);
+    obs_property_set_visible(obs_properties_get(props, TITLEBAR_HEIGHT),
+                             visible && corner.titlebar_mode == WINDOW_TITLEBAR_CROP_CUSTOM);
 }
 
 static bool corner_mode_changed(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
 {
-    window_corner_set_visibility(props, obs_property_visible(property), window_corner_read(settings).mode);
+    window_corner_set_visibility(props, obs_property_visible(property), window_corner_read(settings));
     return true;
 }
 
@@ -54,7 +68,17 @@ void window_corner_add_properties(obs_properties_t *props, bool visible)
 
     obs_properties_add_int_slider(props, CORNER_RADIUS, obs_module_text("WindowCorner.Radius"), MIN_RADIUS, MAX_RADIUS, 1);
     obs_properties_add_color(props, CORNER_COLOR, obs_module_text("WindowCorner.Color"));
-    window_corner_set_visibility(props, visible, WINDOW_CORNER_BOTTOM);
+    obs_property_t *titlebar = obs_properties_add_list(props, TITLEBAR_MODE, obs_module_text("WindowTitlebar.Mode"),
+                                                       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(titlebar, obs_module_text("WindowTitlebar.Auto"), WINDOW_TITLEBAR_CROP_AUTO);
+    obs_property_list_add_int(titlebar, obs_module_text("WindowTitlebar.Standard"), WINDOW_TITLEBAR_CROP_STANDARD_28PT);
+    obs_property_list_add_int(titlebar, obs_module_text("WindowTitlebar.Expanded"), WINDOW_TITLEBAR_CROP_EXPANDED_32PT);
+    obs_property_list_add_int(titlebar, obs_module_text("WindowTitlebar.Toolbar"), WINDOW_TITLEBAR_CROP_TOOLBAR_52PT);
+    obs_property_list_add_int(titlebar, obs_module_text("WindowTitlebar.Custom"), WINDOW_TITLEBAR_CROP_CUSTOM);
+    obs_property_list_add_int(titlebar, obs_module_text("WindowTitlebar.None"), WINDOW_TITLEBAR_CROP_NONE);
+    obs_property_set_modified_callback(titlebar, corner_mode_changed);
+    obs_properties_add_int_slider(props, TITLEBAR_HEIGHT, obs_module_text("WindowTitlebar.Height"), 1, 120, 1);
+    window_corner_set_visibility(props, visible, (struct window_corner_settings) {0});
 }
 
 uint32_t window_corner_output_height(const struct window_corner_settings *corner, uint32_t height)
@@ -62,6 +86,52 @@ uint32_t window_corner_output_height(const struct window_corner_settings *corner
     if (corner->mode == WINDOW_CORNER_CROP && height > corner->radius)
         return height - corner->radius;
     return height;
+}
+
+uint32_t window_titlebar_crop_pixels(const struct window_corner_settings *corner, uint32_t width, uint32_t height,
+                                     CGSize window_points)
+{
+    if (corner->titlebar_mode == WINDOW_TITLEBAR_CROP_NONE || width < 64 || height < 64)
+        return 0;
+
+    double scale = isfinite(window_points.width) && window_points.width > 1.0
+                       ? (double) width / window_points.width : 2.0;
+    double crop_pt = 28.0;
+    switch (corner->titlebar_mode) {
+        case WINDOW_TITLEBAR_CROP_AUTO: {
+            static const unsigned ratios[][2] = {{16, 9}, {16, 10}, {4, 3}, {9, 16}, {64, 27}, {43, 18},
+                                                  {21, 9}, {3, 2}, {1, 1}};
+            for (size_t i = 0; i < sizeof(ratios) / sizeof(ratios[0]); ++i) {
+                long long target = llround((double) width * ratios[i][1] / ratios[i][0]);
+                double difference_pt = ((double) height - (double) target) / scale;
+                if (target >= 16 && difference_pt >= 18.0 && difference_pt <= 64.0)
+                    return height - (uint32_t) target;
+            }
+            break;
+        }
+        case WINDOW_TITLEBAR_CROP_EXPANDED_32PT: crop_pt = 32.0; break;
+        case WINDOW_TITLEBAR_CROP_TOOLBAR_52PT: crop_pt = 52.0; break;
+        case WINDOW_TITLEBAR_CROP_CUSTOM: crop_pt = corner->titlebar_custom_pt; break;
+        case WINDOW_TITLEBAR_CROP_STANDARD_28PT:
+        case WINDOW_TITLEBAR_CROP_NONE: break;
+    }
+
+    double crop = crop_pt * scale;
+    uint32_t min_visible = corner->titlebar_mode == WINDOW_TITLEBAR_CROP_AUTO ? 32 : 16;
+    if (crop >= height - min_visible)
+        return 0;
+    // Keep fixed presets on a whole pixel. Smart mode keeps the exact aspect-ratio result.
+    uint32_t pixels = (uint32_t) llround(crop);
+    return pixels < height - min_visible ? pixels : 0;
+}
+
+uint32_t window_effective_output_height(const struct window_corner_settings *corner, uint32_t width, uint32_t height,
+                                        CGSize window_points, uint32_t *top_crop)
+{
+    uint32_t cropped = window_titlebar_crop_pixels(corner, width, height, window_points);
+    if (top_crop)
+        *top_crop = cropped;
+    return window_corner_output_height(corner, height - cropped);
 }
 
 static void fill_corner(const struct window_corner_settings *corner, uint8_t *pixels, uint32_t width, uint32_t height,
@@ -117,10 +187,9 @@ static void fill_corner(const struct window_corner_settings *corner, uint8_t *pi
 }
 
 void window_corner_fill_bgra(const struct window_corner_settings *corner, uint8_t *pixels, uint32_t width,
-                             uint32_t height, uint32_t stride)
+                             uint32_t height, uint32_t stride, bool top_cropped)
 {
-    bool top = corner->mode == WINDOW_CORNER_ALL || corner->mode == WINDOW_CORNER_SOLID;
-    if ((!top && corner->mode != WINDOW_CORNER_BOTTOM) || width < 8 || height < 8)
+    if (corner->mode == WINDOW_CORNER_CROP || corner->mode == WINDOW_CORNER_ORIGINAL || width < 8 || height < 8)
         return;
 
     uint32_t smaller = width < height ? width : height;
@@ -130,7 +199,7 @@ void window_corner_fill_bgra(const struct window_corner_settings *corner, uint8_
 
     fill_corner(corner, pixels, width, height, stride, radius, false, true);
     fill_corner(corner, pixels, width, height, stride, radius, true, true);
-    if (top) {
+    if (!top_cropped && corner->mode != WINDOW_CORNER_BOTTOM) {
         fill_corner(corner, pixels, width, height, stride, radius, false, false);
         fill_corner(corner, pixels, width, height, stride, radius, true, false);
     }

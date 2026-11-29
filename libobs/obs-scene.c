@@ -726,8 +726,11 @@ static inline bool item_rescaled(const struct obs_scene_item *item)
 
 static inline enum obs_scale_type effective_scale_filter(const struct obs_scene_item *item)
 {
-	if (item->scale_filter == OBS_SCALE_DISABLE && item_rescaled(item))
+	if (item->scale_filter == OBS_SCALE_DISABLE && item_rescaled(item)) {
+		if (fabsf(item->output_scale.x) < 0.5f || fabsf(item->output_scale.y) < 0.5f)
+			return OBS_SCALE_BILINEAR;
 		return OBS_SCALE_LANCZOS;
+	}
 
 	return item->scale_filter;
 }
@@ -776,7 +779,8 @@ static void render_item_texture(struct obs_scene_item *item, enum gs_color_space
 			gs_effect_set_next_sampler(image, obs->video.point_sampler);
 
 		} else if (item_rescaled(item)) {
-			if (type == OBS_SCALE_BILINEAR && (item->output_scale.x < 0.5f || item->output_scale.y < 0.5f)) {
+			if (type == OBS_SCALE_BILINEAR &&
+			    (fabsf(item->output_scale.x) < 0.5f || fabsf(item->output_scale.y) < 0.5f)) {
 				effect = obs->video.bilinear_lowres_effect;
 			} else if (type == OBS_SCALE_BICUBIC) {
 				effect = obs->video.bicubic_effect;

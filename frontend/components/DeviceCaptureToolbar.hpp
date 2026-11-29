@@ -23,3 +23,14 @@ public:
 public slots:
 	void on_activateButton_clicked();
 };
+
+
+#ifdef __APPLE__
+#include "ComboSelectToolbar.hpp"
+
+class AVCaptureToolbar : public ComboSelectToolbar {
+public:
+	AVCaptureToolbar(QWidget *parent, OBSSource source);
+	void Init() override;
+};
+#endif

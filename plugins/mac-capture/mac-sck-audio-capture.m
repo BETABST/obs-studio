@@ -14,9 +14,11 @@ struct audio_capture {
     AudioEngine engine;
     NSArray<NSString *> *targets;
     NSSet<NSNumber *> *processes;
-    dispatch_queue_t tap_queue;
-    dispatch_source_t tap_timer;
+    dispatch_queue_t refresh_queue;
+    dispatch_source_t refresh_timer;
     void *tap_input;
+    AudioDeviceID last_default_output_device;
+    Float64 last_output_sample_rate;
     bool mute;
 };
 
@@ -115,8 +117,20 @@ API_AVAILABLE(macos(14.2)) static void refresh_tap(struct audio_capture *capture
         }
     }
 
-    if ([processes isEqualToSet:capture->processes])
+    AudioDeviceID output = kAudioObjectUnknown;
+    Float64 sample_rate = 0;
+    bool have_output = mac_ca_get_default_output_format(&output, &sample_rate);
+    bool route_changed = have_output &&
+        (output != capture->last_default_output_device || sample_rate != capture->last_output_sample_rate);
+    if ([processes isEqualToSet:capture->processes] && !route_changed)
         return;
+
+    if (route_changed) {
+        if (capture->tap_input)
+            MACCAP_LOG(LOG_INFO, "Rebuilding audio tap for default output %u at %.0f Hz", output, sample_rate);
+        capture->last_default_output_device = output;
+        capture->last_output_sample_rate = sample_rate;
+    }
 
     coreaudio_tap_input_destroy(capture->tap_input);
     capture->tap_input = NULL;
@@ -136,30 +150,34 @@ API_AVAILABLE(macos(14.2)) static void refresh_tap(struct audio_capture *capture
         capture->processes = [processes copy];
 }
 
-static void stop_tap(struct audio_capture *capture)
+static void stop_audio_refresh(struct audio_capture *capture)
 {
-    if (capture->tap_timer) {
-        dispatch_source_cancel(capture->tap_timer);
-        dispatch_sync(capture->tap_queue, ^{});
-        dispatch_release(capture->tap_timer);
-        capture->tap_timer = NULL;
+    if (capture->refresh_timer) {
+        dispatch_source_cancel(capture->refresh_timer);
+        dispatch_sync(capture->refresh_queue, ^{});
+        dispatch_release(capture->refresh_timer);
+        capture->refresh_timer = NULL;
     }
     coreaudio_tap_input_destroy(capture->tap_input);
     capture->tap_input = NULL;
     [capture->processes release];
     capture->processes = nil;
+    capture->last_default_output_device = kAudioObjectUnknown;
+    capture->last_output_sample_rate = 0;
 }
 
 API_AVAILABLE(macos(13.0)) static void destroy_audio_screen_stream(struct screen_capture *sc)
 {
     screen_capture_stop_stream(sc, sc->disp, false, true);
-    [sc->disp release];
-    sc->disp = nil;
+    @synchronized (sc->capture_delegate) {
+        [sc->disp release];
+        sc->disp = nil;
+    }
     [sc->stream_properties release];
     sc->stream_properties = nil;
 }
 
-API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct audio_capture *capture)
+API_AVAILABLE(macos(13.0)) static bool refresh_audio_screen_filter(struct audio_capture *capture)
 {
     struct screen_capture *sc = &capture->screen;
     screen_capture_build_content_list(sc, true);
@@ -178,10 +196,13 @@ API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct audio_cap
     }
 
     NSMutableArray<SCRunningApplication *> *apps = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *processes = [NSMutableSet set];
     if (sc->audio_capture_type != ScreenCaptureAudioDesktopStream) {
         for (SCRunningApplication *app in sc->shareable_content.applications) {
-            if (matches_application(capture->targets, app.bundleIdentifier, app.applicationName))
+            if (matches_application(capture->targets, app.bundleIdentifier, app.applicationName)) {
                 [apps addObject:app];
+                [processes addObject:@(app.processID)];
+            }
         }
     }
 
@@ -193,9 +214,36 @@ API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct audio_cap
         filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:apps exceptingWindows:@[]];
     }
     os_sem_post(sc->shareable_content_available);
-    if (!filter)
+    if (!filter) {
+        destroy_audio_screen_stream(sc);
+        [capture->processes release];
+        capture->processes = [processes copy];
         return true;
+    }
 
+    if (sc->disp && !os_atomic_load_bool(&sc->capture_failed)) {
+        dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+        __block bool updated = false;
+        [sc->disp updateContentFilter:filter completionHandler:^(NSError *error) {
+            updated = error == nil;
+            if (error)
+                MACCAP_LOG(LOG_WARNING, "Failed to refresh audio application filter: %s",
+                           error.localizedDescription.UTF8String);
+            dispatch_semaphore_signal(finished);
+        }];
+        dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
+        dispatch_release(finished);
+        [filter release];
+        if (!updated)
+            return false;
+        [capture->processes release];
+        capture->processes = [processes copy];
+        MACCAP_LOG(LOG_INFO, "Updated ScreenCaptureKit audio filter (%lu target processes)",
+                   (unsigned long) processes.count);
+        return true;
+    }
+
+    destroy_audio_screen_stream(sc);
     sc->stream_properties = [[SCStreamConfiguration alloc] init];
     sc->stream_properties.capturesAudio = YES;
     sc->stream_properties.excludesCurrentProcessAudio = YES;
@@ -210,38 +258,61 @@ API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct audio_cap
         sc->stream_properties.sampleRate = info.samples_per_sec;
     }
 
-    sc->disp = [[SCStream alloc] initWithFilter:filter configuration:sc->stream_properties delegate:sc->capture_delegate];
+    @synchronized (sc->capture_delegate) {
+        sc->disp = [[SCStream alloc] initWithFilter:filter configuration:sc->stream_properties
+                                          delegate:sc->capture_delegate];
+    }
     [filter release];
     if (!screen_capture_start_stream(sc, sc->disp, false, true)) {
         destroy_audio_screen_stream(sc);
         return false;
     }
+    [capture->processes release];
+    capture->processes = [processes copy];
     return true;
+}
+
+API_AVAILABLE(macos(13.0)) static void poll_audio_screen_filter(struct audio_capture *capture)
+{
+    NSMutableSet<NSNumber *> *processes = [NSMutableSet set];
+    for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+        if (matches_application(capture->targets, app.bundleIdentifier, app.localizedName))
+            [processes addObject:@(app.processIdentifier)];
+    }
+    struct screen_capture *sc = &capture->screen;
+    if (os_atomic_load_bool(&sc->capture_failed) || ![processes isEqualToSet:capture->processes]) {
+        bool refreshed = refresh_audio_screen_filter(capture);
+        os_atomic_set_bool(&sc->capture_failed, !refreshed);
+    }
 }
 
 API_AVAILABLE(macos(13.0)) static void start_audio_capture(struct audio_capture *capture)
 {
-    if (@available(macOS 14.2, *)) {
-        if (capture->engine == AudioEngineTap) {
-            if (!mac_ca_tap_host_has_usage_description()) {
-                MACCAP_ERR("CoreAudio Tap needs NSAudioCaptureUsageDescription in the host bundle");
-                capture->screen.capture_failed = true;
-                return;
-            }
-
-            capture->tap_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, capture->tap_queue);
-            dispatch_source_set_timer(capture->tap_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 5);
-            dispatch_source_set_event_handler(capture->tap_timer, ^{
-                @autoreleasepool {
-                    refresh_tap(capture);
-                }
-            });
-            dispatch_resume(capture->tap_timer);
-            return;
-        }
+    struct screen_capture *sc = &capture->screen;
+    if (capture->engine == AudioEngineTap && !mac_ca_tap_host_has_usage_description()) {
+        MACCAP_ERR("CoreAudio Tap needs NSAudioCaptureUsageDescription in the host bundle");
+        os_atomic_set_bool(&sc->capture_failed, true);
+        return;
     }
-    if (!init_audio_screen_stream(capture))
-        capture->screen.capture_failed = true;
+
+    if (capture->engine == AudioEngineScreenCaptureKit && sc->audio_capture_type == ScreenCaptureAudioDesktopStream) {
+        os_atomic_set_bool(&sc->capture_failed, !refresh_audio_screen_filter(capture));
+        return;
+    }
+
+    capture->refresh_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, capture->refresh_queue);
+    dispatch_source_set_timer(capture->refresh_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 5);
+    dispatch_source_set_event_handler(capture->refresh_timer, ^{
+        @autoreleasepool {
+            if (capture->engine == AudioEngineTap) {
+                if (@available(macOS 14.2, *))
+                    refresh_tap(capture);
+            } else {
+                poll_audio_screen_filter(capture);
+            }
+        }
+    });
+    dispatch_resume(capture->refresh_timer);
 }
 
 static void sck_audio_capture_defaults(obs_data_t *settings)
@@ -269,13 +340,13 @@ API_AVAILABLE(macos(13.0)) static void sck_audio_capture_update(void *data, obs_
         ScreenCaptureAudioStreamType type = (ScreenCaptureAudioStreamType) obs_data_get_int(settings, "type");
         NSArray<NSString *> *targets = read_targets(settings);
         bool mute = obs_data_get_int(settings, "mute_behavior") == 1;
-        if (!sc->capture_failed && engine == capture->engine && type == sc->audio_capture_type &&
+        if (!os_atomic_load_bool(&sc->capture_failed) && engine == capture->engine && type == sc->audio_capture_type &&
             mute == capture->mute && [targets isEqualToArray:capture->targets])
             return;
 
-        stop_tap(capture);
+        stop_audio_refresh(capture);
         destroy_audio_screen_stream(sc);
-        sc->capture_failed = false;
+        os_atomic_set_bool(&sc->capture_failed, false);
         capture->engine = engine;
         sc->audio_capture_type = type;
         capture->mute = mute;
@@ -295,7 +366,7 @@ API_AVAILABLE(macos(13.0)) static void *sck_audio_capture_create(obs_data_t *set
     sc->capture_queue = dispatch_queue_create("org.obsproject.sck.audio", DISPATCH_QUEUE_SERIAL);
     sc->capture_delegate = [[ScreenCaptureDelegate alloc] init];
     sc->capture_delegate.sc = sc;
-    capture->tap_queue = dispatch_queue_create("org.obsproject.coreaudio-tap", DISPATCH_QUEUE_SERIAL);
+    capture->refresh_queue = dispatch_queue_create("org.obsproject.coreaudio-tap", DISPATCH_QUEUE_SERIAL);
     sck_audio_capture_update(capture, settings);
     return capture;
 }
@@ -304,7 +375,7 @@ API_AVAILABLE(macos(13.0)) static void sck_audio_capture_destroy(void *data)
 {
     struct audio_capture *capture = data;
     struct screen_capture *sc = &capture->screen;
-    stop_tap(capture);
+    stop_audio_refresh(capture);
     destroy_audio_screen_stream(sc);
     @synchronized (sc->capture_delegate) {
         sc->capture_delegate.sc = NULL;
@@ -315,7 +386,7 @@ API_AVAILABLE(macos(13.0)) static void sck_audio_capture_destroy(void *data)
     [sc->capture_delegate release];
     [capture->targets release];
     dispatch_release(sc->capture_queue);
-    dispatch_release(capture->tap_queue);
+    dispatch_release(capture->refresh_queue);
     bfree(capture);
 }
 
@@ -390,7 +461,7 @@ static bool audio_settings_changed(void *data, obs_properties_t *props, obs_prop
 
 API_AVAILABLE(macos(13.0)) static void restart_audio_capture(struct audio_capture *capture)
 {
-    capture->screen.capture_failed = true;
+    os_atomic_set_bool(&capture->screen.capture_failed, true);
     obs_data_t *settings = obs_source_get_settings(capture->screen.source);
     sck_audio_capture_update(capture, settings);
     obs_data_release(settings);
@@ -414,7 +485,7 @@ static bool reactivate_capture(obs_properties_t *props __unused, obs_property_t 
     if (!capture)
         return false;
     restart_audio_capture(capture);
-    obs_property_set_enabled(property, capture->screen.capture_failed);
+    obs_property_set_enabled(property, os_atomic_load_bool(&capture->screen.capture_failed));
     return true;
 }
 
@@ -448,7 +519,7 @@ API_AVAILABLE(macos(13.0)) static obs_properties_t *sck_audio_capture_properties
 
     obs_property_t *restart = obs_properties_add_button2(props, "reactivate_capture", obs_module_text("SCK.Restart"),
                                                         reactivate_capture, data);
-    obs_property_set_enabled(restart, capture && capture->screen.capture_failed);
+    obs_property_set_enabled(restart, capture && os_atomic_load_bool(&capture->screen.capture_failed));
 
     if (capture) {
         obs_data_t *settings = obs_source_get_settings(capture->screen.source);

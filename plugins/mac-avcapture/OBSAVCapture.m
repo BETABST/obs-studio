@@ -1119,7 +1119,7 @@ static const UInt32 kMaxFrameRateRangesInDescription = 10;
         CFPropertyListRef transferFunction =
             CMFormatDescriptionGetExtension(description, kCMFormatDescriptionExtension_TransferFunction);
 
-        if (!matrix) {
+        if (!transferFunction) {
             return VIDEO_CS_DEFAULT;
         }
 

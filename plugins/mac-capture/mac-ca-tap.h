@@ -2,15 +2,19 @@
 
 #include <CoreAudio/CoreAudio.h>
 #include <obs.h>
+#include <dispatch/dispatch.h>
 
 #define OBS_AUDIO_TAP_DEVICE_UID_PREFIX "org.obsproject.audio-tap."
 
 struct mac_ca_tap {
 	AudioObjectID id;
 	AudioDeviceID device;
+	dispatch_source_t exclusion_timer;
+	dispatch_queue_t exclusion_queue;
 };
 
 bool mac_ca_tap_supported(void);
+bool mac_ca_get_default_output_format(AudioDeviceID *device, Float64 *sample_rate);
 bool mac_ca_tap_host_has_usage_description(void);
 bool mac_ca_tap_create_desktop(struct mac_ca_tap *tap, const char *device_uid);
 void mac_ca_tap_destroy(struct mac_ca_tap *tap);

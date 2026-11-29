@@ -31,7 +31,7 @@ float4 PSDrawD65P3(VertInOut vert_in) : TARGET
 {
 	float4 rgba = image.Sample(def_sampler, vert_in.uv);
 	rgba.rgb = srgb_nonlinear_to_linear(rgba.rgb);
-	rgba.rgb = d65p3_to_rec709(rgba.rgb);
+	rgba.rgb = saturate(d65p3_to_rec709(rgba.rgb));
 	return rgba;
 }
 

@@ -70,7 +70,7 @@ OSType sck_get_preferred_pixel_format(void)
         struct screen_capture *sc = self.sc;
         if (!sc || (stream != sc->disp && stream != sc->audio_disp))
             return;
-        sc->capture_failed = true;
+        os_atomic_set_bool(&sc->capture_failed, true);
         obs_source_update_properties(sc->source);
     }
 }
@@ -159,6 +159,40 @@ void screen_capture_build_content_list(struct screen_capture *sc, bool display_c
                                                  completionHandler:new_content_received];
 }
 
+SCWindow *screen_capture_match_window(NSArray<SCWindow *> *windows, CGWindowID window_id, NSString *bundle_id,
+                                      NSString *owner_name, NSString *title)
+{
+    SCWindow *exact = nil;
+    SCWindow *partial = nil;
+    SCWindow *main_window = nil;
+    CGFloat largest_area = 0;
+    for (SCWindow *window in windows) {
+        SCRunningApplication *app = window.owningApplication;
+        bool same_app = bundle_id.length
+            ? [app.bundleIdentifier isEqualToString:bundle_id]
+            : owner_name.length && [app.applicationName isEqualToString:owner_name];
+        if (window_id != kCGNullWindowID && window.windowID == window_id &&
+            (same_app || (!bundle_id.length && !owner_name.length)))
+            return window;
+        if (!same_app)
+            continue;
+
+        NSString *candidate_title = window.title ?: @"";
+        if (title.length && [candidate_title isEqualToString:title] && !exact)
+            exact = window;
+        else if (title.length && candidate_title.length && !partial &&
+                 ([candidate_title containsString:title] || [title hasPrefix:candidate_title]))
+            partial = window;
+
+        CGFloat area = window.frame.size.width * window.frame.size.height;
+        if (window.windowLayer == 0 && area >= 160 * 120 && area > largest_area) {
+            main_window = window;
+            largest_area = area;
+        }
+    }
+    return exact ?: partial ?: main_window;
+}
+
 bool build_display_list(struct screen_capture *sc, obs_properties_t *props)
 {
     os_sem_wait(sc->shareable_content_available);
@@ -168,7 +202,7 @@ bool build_display_list(struct screen_capture *sc, obs_properties_t *props)
 
     // Add null entry to the top of the content list, to avoid inadvertent capture of the first enumerated display
     // when opening the source's properties window
-    obs_property_list_add_string(display_list, " ", NULL);
+    obs_property_list_add_string(display_list, " ", "");
 
     for (SCDisplay *display in sc->shareable_content.displays) {
         NSScreen *display_screen = nil;
@@ -196,11 +230,16 @@ bool build_display_list(struct screen_capture *sc, obs_properties_t *props)
                  dimension_buffer[3]);
 
         CFUUIDRef display_uuid = CGDisplayCreateUUIDFromDisplayID(display.displayID);
+        if (!display_uuid)
+            continue;
         CFStringRef uuid_string = CFUUIDCreateString(kCFAllocatorDefault, display_uuid);
-        obs_property_list_add_string(display_list, name_buffer,
-                                     CFStringGetCStringPtr(uuid_string, kCFStringEncodingUTF8));
-        CFRelease(uuid_string);
         CFRelease(display_uuid);
+        if (!uuid_string)
+            continue;
+        char uuid[37];
+        if (CFStringGetCString(uuid_string, uuid, sizeof(uuid), kCFStringEncodingUTF8))
+            obs_property_list_add_string(display_list, name_buffer, uuid);
+        CFRelease(uuid_string);
     }
 
     os_sem_post(sc->shareable_content_available);
@@ -266,7 +305,7 @@ bool build_application_list(struct screen_capture *sc, obs_properties_t *props)
 
     // Add null entry to the top of the content list, to avoid inadvertent capture of the first enumerated application
     // when opening the source's properties window
-    obs_property_list_add_string(application_list, " ", 0);
+    obs_property_list_add_string(application_list, " ", "");
 
     NSArray<SCRunningApplication *> *filteredApplications;
     filteredApplications = [sc->shareable_content.applications
@@ -347,11 +386,11 @@ API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture
     if (!frame_surface)
         return;
 
+    if (pthread_mutex_lock(&sc->mutex))
+        return;
     CGSize dimensions = sc->capture_type == ScreenCaptureWindowStream
         ? window_frame_pixel_size(sc, sample_buffer)
         : CGSizeMake((CGFloat) CVPixelBufferGetWidth(image_buffer), (CGFloat) CVPixelBufferGetHeight(image_buffer));
-    if (pthread_mutex_lock(&sc->mutex))
-        return;
 
     bool resize = isfinite(dimensions.width) && isfinite(dimensions.height) && dimensions.width > 0 &&
                   dimensions.height > 0 && !CGSizeEqualToSize(sc->frame.size, dimensions);

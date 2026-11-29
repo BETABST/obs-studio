@@ -6,6 +6,8 @@
 #define WINDOW_NUMBER ((NSString *) kCGWindowNumber)
 #define OWNER_NAME    ((NSString *) kCGWindowOwnerName)
 #define OWNER_PID     ((NSString *) kCGWindowOwnerPID)
+#define WINDOW_LAYER  ((NSString *) kCGWindowLayer)
+#define WINDOW_BOUNDS ((NSString *) kCGWindowBounds)
 
 static NSComparator win_info_cmp = ^(NSDictionary *o1, NSDictionary *o2) {
     NSComparisonResult res = [o1[OWNER_NAME] compare:o2[OWNER_NAME]];
@@ -16,7 +18,7 @@ static NSComparator win_info_cmp = ^(NSDictionary *o1, NSDictionary *o2) {
     if (res != NSOrderedSame)
         return res;
 
-    res = [o1[WINDOW_NAME] compare:o2[WINDOW_NAME]];
+    res = [(o1[WINDOW_NAME] ?: @"") compare:(o2[WINDOW_NAME] ?: @"")];
     if (res != NSOrderedSame)
         return res;
 
@@ -48,22 +50,36 @@ bool find_window(cocoa_window_t cw, obs_data_t *settings, bool force)
     if (!cw->window_name.length && !cw->owner_name.length)
         goto invalid_name;
 
+    NSDictionary *matched = nil;
+    CGFloat largest_area = 0;
     for (NSDictionary *dict in enumerate_windows()) {
         if (![cw->owner_name isEqualToString:dict[OWNER_NAME]])
             continue;
 
-        if (![cw->window_name isEqualToString:dict[WINDOW_NAME]])
-            continue;
+        NSString *title = dict[WINDOW_NAME] ?: @"";
+        if (cw->window_name.length && [cw->window_name isEqualToString:title]) {
+            matched = dict;
+            break;
+        }
 
-        pthread_mutex_unlock(&cw->name_lock);
+        CGRect bounds;
+        NSDictionary *frame = dict[WINDOW_BOUNDS];
+        if ([dict[WINDOW_LAYER] intValue] == 0 && frame &&
+            CGRectMakeWithDictionaryRepresentation((CFDictionaryRef) frame, &bounds)) {
+            CGFloat area = bounds.size.width * bounds.size.height;
+            if (area >= 160 * 120 && area > largest_area) {
+                matched = dict;
+                largest_area = area;
+            }
+        }
+    }
 
-        NSNumber *window_id = (NSNumber *) dict[WINDOW_NUMBER];
-        cw->window_id = window_id.intValue;
-        NSNumber *owner_pid = (NSNumber *) dict[OWNER_PID];
-        cw->owner_pid = owner_pid.intValue;
-
+    if (matched) {
+        cw->window_id = [matched[WINDOW_NUMBER] unsignedIntValue];
+        cw->owner_pid = [matched[OWNER_PID] intValue];
         obs_data_set_int(settings, "window", cw->window_id);
         obs_data_set_int(settings, "owner_pid", cw->owner_pid);
+        pthread_mutex_unlock(&cw->name_lock);
         return true;
     }
 
@@ -92,23 +108,23 @@ void init_window(cocoa_window_t cw, obs_data_t *settings)
     for (NSDictionary *dict in enumerate_windows()) {
         bool owner_names_match = [cw->owner_name isEqualToString:dict[OWNER_NAME]];
         bool ids_match = [owner_pid isEqualToNumber:dict[OWNER_PID]] && [window_id isEqualToNumber:dict[WINDOW_NUMBER]];
-        bool window_names_match = [cw->window_name isEqualToString:dict[WINDOW_NAME]];
+        bool window_names_match = cw->window_name.length &&
+                                  [cw->window_name isEqualToString:(dict[WINDOW_NAME] ?: @"")];
 
         if (owner_names_match && (ids_match || window_names_match)) {
-            pthread_mutex_unlock(&cw->name_lock);
-
             cw->window_id = [dict[WINDOW_NUMBER] intValue];
             cw->owner_pid = [dict[OWNER_PID] intValue];
 
             obs_data_set_int(settings, "window", cw->window_id);
             obs_data_set_int(settings, "owner_pid", cw->owner_pid);
+            pthread_mutex_unlock(&cw->name_lock);
             return;
         }
     }
 
 invalid_name:
     pthread_mutex_unlock(&cw->name_lock);
-    return;
+    find_window(cw, settings, true);
 }
 
 void destroy_window(cocoa_window_t cw)
@@ -127,10 +143,9 @@ void update_window(cocoa_window_t cw, obs_data_t *settings)
     cw->window_name = @(obs_data_get_string(settings, "window_name"));
     [cw->owner_name retain];
     [cw->window_name retain];
-    pthread_mutex_unlock(&cw->name_lock);
-
     cw->owner_pid = (int) obs_data_get_int(settings, "owner_pid");
     cw->window_id = (unsigned int) obs_data_get_int(settings, "window");
+    pthread_mutex_unlock(&cw->name_lock);
 }
 
 static inline const char *make_name(NSString *owner, NSString *name)

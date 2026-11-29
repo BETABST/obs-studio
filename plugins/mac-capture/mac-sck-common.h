@@ -51,7 +51,8 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     gs_effect_t *corner_effect;
     struct window_corner_settings corner;
     volatile long window_width;
-    volatile long window_height;
+    volatile long window_output_height;
+    uint32_t window_top_crop;
     gs_texture_t *tex;
     struct mac_iosurface_copy snapshot;
     ScreenCaptureFramePacing frame_pacing;
@@ -78,7 +79,9 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
 
     os_sem_t *shareable_content_available;
     IOSurfaceRef current, prev;
-    bool capture_failed;
+    volatile bool capture_failed;
+    volatile bool reconnect_pending;
+    uint64_t last_reconnect_attempt_ns;
 
     pthread_mutex_t mutex;
 
@@ -87,6 +90,10 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     CGDirectDisplayID display;
     CGWindowID window;
     NSString *application_id;
+    pid_t target_application_pid;
+    NSString *window_bundle_id;
+    NSString *window_owner_name;
+    NSString *window_title;
 };
 
 bool is_screen_capture_available(void);
@@ -100,6 +107,10 @@ API_AVAILABLE(macos(12.5))
 void screen_capture_stop_stream(struct screen_capture *sc, SCStream *stream, bool video, bool audio);
 
 API_AVAILABLE(macos(12.5)) void screen_capture_build_content_list(struct screen_capture *sc, bool display_capture);
+
+API_AVAILABLE(macos(12.5))
+SCWindow *screen_capture_match_window(NSArray<SCWindow *> *windows, CGWindowID window_id, NSString *bundle_id,
+                                      NSString *owner_name, NSString *title);
 
 API_AVAILABLE(macos(12.5)) bool build_display_list(struct screen_capture *sc, obs_properties_t *props);
 

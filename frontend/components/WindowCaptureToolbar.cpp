@@ -25,6 +25,22 @@ void WindowCaptureToolbar::Init()
 		return;
 	}
 
+#ifdef __APPLE__
+	OBSSource source = GetSource();
+	if (source && strcmp(obs_source_get_id(source), "screen_capture") == 0) {
+		auto update = [](void *data, calldata_t *) {
+			auto *toolbar = static_cast<WindowCaptureToolbar *>(data);
+			QMetaObject::invokeMethod(toolbar, &WindowCaptureToolbar::RefreshScreenCaptureTarget,
+						  Qt::QueuedConnection);
+		};
+		signal_handler_t *sourceSignals = obs_source_get_signal_handler(source);
+		sourceUpdate = OBSSignal(sourceSignals, "update", update, this);
+		propertiesUpdate = OBSSignal(sourceSignals, "update_properties", update, this);
+		RefreshScreenCaptureTarget();
+		return;
+	}
+#endif
+
 	const char *device_str = get_os_text(mod, "WindowCapture.Window", "WindowUtils.Window", "Window");
 	ui->deviceLabel->setText(device_str);
 
@@ -40,3 +56,38 @@ void WindowCaptureToolbar::Init()
 
 	ComboSelectToolbar::Init();
 }
+
+
+#ifdef __APPLE__
+void WindowCaptureToolbar::RefreshScreenCaptureTarget()
+{
+	OBSSource source = GetSource();
+	if (!source)
+		return;
+
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	switch (obs_data_get_int(settings, "type")) {
+	case 1:
+		prop_name = "window";
+		is_int = true;
+		break;
+	case 2:
+		prop_name = "application";
+		is_int = false;
+		break;
+	default:
+		prop_name = "display_uuid";
+		is_int = false;
+		break;
+	}
+	props = obs_source_properties(source);
+	obs_property_t *property = obs_properties_get(props, prop_name);
+	if (!property)
+		return;
+	ui->deviceLabel->setText(obs_property_description(property));
+	bool blocked = ui->device->blockSignals(true);
+	ui->device->clear();
+	ui->device->blockSignals(blocked);
+	ComboSelectToolbar::Init();
+}
+#endif

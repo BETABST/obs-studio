@@ -482,7 +482,7 @@ void OBSBasic::on_actionShowProfileFolder_triggered()
 
 void OBSBasic::on_actionAlwaysOnTop_triggered()
 {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 	/* Make sure all dialogs are safely and successfully closed before
 	 * switching the always on top mode due to the fact that windows all
 	 * have to be recreated, so queue the actual toggle to happen after

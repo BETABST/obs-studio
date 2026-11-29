@@ -169,6 +169,18 @@ std::optional<QWidget *> OBSBasic::createContextBarWidget(obs_source_t *source)
 		contextBarWidget->Init();
 		return contextBarWidget;
 
+#ifdef __APPLE__
+	} else if (strcmp(id, "screen_capture") == 0) {
+		auto *toolbar = new WindowCaptureToolbar(ui->emptySpace, source);
+		toolbar->Init();
+		return toolbar;
+
+	} else if (strcmp(id, "macos-avcapture") == 0 || strcmp(id, "macos-avcapture-fast") == 0) {
+		auto *toolbar = new AVCaptureToolbar(ui->emptySpace, source);
+		toolbar->Init();
+		return toolbar;
+
+#endif
 	} else if (strcmp(id, "window_capture") == 0 || strcmp(id, "xcomposite_input") == 0) {
 		WindowCaptureToolbar *contextBarWidget = new WindowCaptureToolbar(ui->emptySpace, source);
 		contextBarWidget->Init();

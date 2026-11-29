@@ -415,23 +415,24 @@ static OSStatus session_set_colorspace(VTCompressionSessionRef session, enum vid
 void sample_encoded_callback(void *data, void *source, OSStatus status, VTEncodeInfoFlags info_flags,
 			     CMSampleBufferRef buffer)
 {
+	CVPixelBufferRef pixbuf = source;
+	if (pixbuf)
+		CFRelease(pixbuf);
 
 	if (status != noErr) {
 		log_osstatus(LOG_ERROR, NULL, "encoder callback", status);
 		return;
 	}
 
-	if (info_flags == kVTEncodeInfo_FrameDropped) {
+	if (info_flags & kVTEncodeInfo_FrameDropped)
 		VT_LOG(LOG_INFO, "Frame dropped by encoder");
-	}
 
 	CMSimpleQueueRef queue = data;
-	CVPixelBufferRef pixbuf = source;
 	if (buffer != NULL) {
 		CFRetain(buffer);
-		CMSimpleQueueEnqueue(queue, buffer);
+		if (CMSimpleQueueEnqueue(queue, buffer) != noErr)
+			CFRelease(buffer);
 	}
-	CFRelease(pixbuf);
 }
 
 static inline CFDictionaryRef create_encoder_spec(const char *vt_encoder_id)
@@ -519,12 +520,14 @@ static OSStatus create_encoder(struct vt_encoder *enc)
 	code = VTCompressionSessionCreate(kCFAllocatorDefault, enc->width, enc->height, enc->codec_type, encoder_spec,
 					  pixbuf_spec, NULL, &sample_encoded_callback, enc->queue, &s);
 
-	if (code != noErr) {
-		log_osstatus(LOG_ERROR, enc, "VTCompressionSessionCreate", code);
-	}
-
 	CFRelease(encoder_spec);
 	CFRelease(pixbuf_spec);
+
+	if (code != noErr) {
+		log_osstatus(LOG_ERROR, enc, "VTCompressionSessionCreate", code);
+		return code;
+	}
+	enc->session = s;
 
 	CFBooleanRef b = NULL;
 	code = VTSessionCopyProperty(s, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &b);
@@ -538,42 +541,37 @@ static OSStatus create_encoder(struct vt_encoder *enc)
 		CFRelease(b);
 
 	if (enc->codec_type == kCMVideoCodecType_H264 || enc->codec_type == kCMVideoCodecType_HEVC) {
-		// This can fail when using GPU hardware encoding
-		code = session_set_prop_int(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, enc->keyint);
-		if (code != noErr)
-			log_osstatus(LOG_WARNING, enc,
-				     "setting kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration failed, "
-				     "keyframe interval might be incorrect",
-				     code);
+		double actual_frame_rate = (double)enc->fps_num / (double)enc->fps_den;
+		if (enc->keyint > 0) {
+			int interval = (int)llround(enc->keyint * actual_frame_rate);
+			code = session_set_prop_int(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, interval);
+			if (code != noErr)
+				return code;
+			code = session_set_prop_int(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+						    enc->keyint);
+			if (code != noErr)
+				log_osstatus(LOG_WARNING, enc, "setting MaxKeyFrameIntervalDuration failed", code);
+		}
 
-		CFTypeRef session_keys[4] = {kVTCompressionPropertyKey_MaxKeyFrameInterval,
-					     kVTCompressionPropertyKey_ExpectedFrameRate,
-					     kVTCompressionPropertyKey_AllowFrameReordering,
-					     kVTCompressionPropertyKey_ProfileLevel};
-
-		int actual_frame_rate = enc->fps_num / enc->fps_den;
-		int key_frame_interval = enc->keyint * actual_frame_rate;
-
-		CFNumberRef MaxKeyFrameInterval =
-			CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &key_frame_interval);
+		CFTypeRef session_keys[] = {kVTCompressionPropertyKey_ExpectedFrameRate,
+					    kVTCompressionPropertyKey_AllowFrameReordering,
+					    kVTCompressionPropertyKey_ProfileLevel};
 		CFNumberRef ExpectedFrameRate =
-			CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &actual_frame_rate);
+			CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &actual_frame_rate);
 		CFTypeRef AllowFrameReordering = enc->bframes ? kCFBooleanTrue : kCFBooleanFalse;
 
 		video_t *video = obs_encoder_video(enc->encoder);
 		const struct video_output_info *voi = video_output_get_info(video);
 		CFTypeRef ProfileLevel = obs_to_vt_profile(enc->codec_type, enc->profile, voi->format);
 
-		CFTypeRef session_values[4] = {MaxKeyFrameInterval, ExpectedFrameRate, AllowFrameReordering,
-					       ProfileLevel};
+		CFTypeRef session_values[] = {ExpectedFrameRate, AllowFrameReordering, ProfileLevel};
 
 		CFDictionaryRef session_properties =
-			CFDictionaryCreate(kCFAllocatorDefault, session_keys, session_values, 4,
+			CFDictionaryCreate(kCFAllocatorDefault, session_keys, session_values, 3,
 					   &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
 		code = VTSessionSetProperties(s, session_properties);
 
-		CFRelease(MaxKeyFrameInterval);
 		CFRelease(ExpectedFrameRate);
 		CFRelease(AllowFrameReordering);
 		CFRelease(ProfileLevel);
@@ -591,9 +589,12 @@ static OSStatus create_encoder(struct vt_encoder *enc)
 
 		session_set_spatial_aq(s, enc);
 
-		code = session_set_prop(s, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse);
-		if (code != noErr)
-			log_osstatus(LOG_WARNING, enc, "setting PrioritizeEncodingSpeedOverQuality failed", code);
+		if (__builtin_available(macOS 14.0, *)) {
+			code = session_set_prop(s, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+						kCFBooleanFalse);
+			if (code != noErr)
+				log_osstatus(LOG_WARNING, enc, "setting PrioritizeEncodingSpeedOverQuality failed", code);
+		}
 	}
 
 	// This can fail depending on hardware configuration
@@ -614,8 +615,6 @@ static OSStatus create_encoder(struct vt_encoder *enc)
 		return code;
 	}
 
-	enc->session = s;
-
 	return noErr;
 }
 
@@ -627,6 +626,12 @@ static void vt_destroy(void *data)
 		if (enc->session != NULL) {
 			VTCompressionSessionInvalidate(enc->session);
 			CFRelease(enc->session);
+		}
+		if (enc->queue != NULL) {
+			const void *buffer;
+			while ((buffer = CMSimpleQueueDequeue(enc->queue)) != NULL)
+				CFRelease(buffer);
+			CFRelease(enc->queue);
 		}
 		da_free(enc->packet_data);
 		da_free(enc->extra_data);
@@ -1093,7 +1098,7 @@ bool get_cached_pixel_buffer(struct vt_encoder *enc, CVPixelBufferRef *buf)
 	OSStatus code;
 	CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(enc->session);
 	if (!pool)
-		return kCVReturnError;
+		return false;
 
 	CVPixelBufferRef pixbuf;
 	code = CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixbuf);
@@ -1193,6 +1198,8 @@ static bool vt_encode(void *data, struct encoder_frame *frame, struct encoder_pa
 	return parse_sample(enc, buffer, packet, off);
 
 fail:
+	if (pixbuf)
+		CFRelease(pixbuf);
 	return false;
 }
 

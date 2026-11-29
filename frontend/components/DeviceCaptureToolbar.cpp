@@ -57,3 +57,21 @@ void DeviceCaptureToolbar::on_activateButton_clicked()
 	proc_handler_call(ph, "activate", &cd);
 	calldata_free(&cd);
 }
+
+
+#ifdef __APPLE__
+AVCaptureToolbar::AVCaptureToolbar(QWidget *parent, OBSSource source) : ComboSelectToolbar(parent, source) {}
+
+void AVCaptureToolbar::Init()
+{
+	delete ui->activateButton;
+	ui->activateButton = nullptr;
+
+	prop_name = "device";
+	obs_module_t *module = obs_get_module("mac-avcapture");
+	if (!module)
+		return;
+	ui->deviceLabel->setText(obs_module_get_locale_text(module, "Device"));
+	ComboSelectToolbar::Init();
+}
+#endif

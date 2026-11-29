@@ -373,7 +373,20 @@ int audio_output_open(audio_t **audio, struct audio_output_info *info)
 		goto fail0;
 	if (os_event_init(&out->stop_event, OS_EVENT_TYPE_MANUAL) != 0)
 		goto fail1;
-	if (pthread_create(&out->thread, NULL, audio_thread, out) != 0)
+#ifdef __APPLE__
+	pthread_attr_t attr;
+	int thread_result;
+	if (pthread_attr_init(&attr) == 0) {
+		pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+		thread_result = pthread_create(&out->thread, &attr, audio_thread, out);
+		pthread_attr_destroy(&attr);
+	} else {
+		thread_result = pthread_create(&out->thread, NULL, audio_thread, out);
+	}
+#else
+	int thread_result = pthread_create(&out->thread, NULL, audio_thread, out);
+#endif
+	if (thread_result != 0)
 		goto fail2;
 
 	out->initialized = true;
