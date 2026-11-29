@@ -442,6 +442,7 @@ static io_connect_t direct_fn_connection;
 static int original_fn_mode;
 
 #define MAX_CARBON_HOTKEYS 128
+#define OBS_CARBON_HOTKEY_SIG 0x4F425348U
 struct carbon_binding_spec {
     obs_key_t key;
     uint32_t modifiers;
@@ -482,7 +483,7 @@ static OSStatus CarbonHotKeyEventHandler(EventHandlerCallRef nextHandler __unuse
     EventHotKeyID hotKeyID;
     OSStatus status = GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(hotKeyID), NULL,
                                         &hotKeyID);
-    if (status != noErr || hotKeyID.signature != 'OBSH')
+    if (status != noErr || hotKeyID.signature != OBS_CARBON_HOTKEY_SIG)
         return eventNotHandledErr;
 
     obs_key_t key = (obs_key_t)((hotKeyID.id >> 8) & 0xFFFF);
@@ -592,7 +593,8 @@ static void sync_carbon_hotkeys_if_needed(void)
             int vk = obs_key_to_virtual_key(heap_specs[i].key);
             if (vk == INVALID_KEY)
                 continue;
-            EventHotKeyID hkid = {'OBSH', (UInt32)(((uint32_t)heap_specs[i].key << 8) | (heap_specs[i].modifiers & 0xFF))};
+            EventHotKeyID hkid = {OBS_CARBON_HOTKEY_SIG,
+                                  (UInt32)(((uint32_t)heap_specs[i].key << 8) | (heap_specs[i].modifiers & 0xFF))};
             EventHotKeyRef ref = NULL;
             OSStatus st = RegisterEventHotKey((UInt32)vk, obs_modifiers_to_carbon(heap_specs[i].modifiers), hkid,
                                               GetApplicationEventTarget(), 0, &ref);
