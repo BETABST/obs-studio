@@ -171,6 +171,13 @@ void os_cpu_usage_info_destroy(os_cpu_usage_info_t *info)
 
 #endif
 
+void os_sleep_ms(uint32_t duration)
+{
+	usleep(duration * 1000);
+}
+
+#if !defined(__APPLE__)
+
 bool os_sleepto_ns(uint64_t time_target)
 {
 	uint64_t current = os_gettime_ns();
@@ -209,13 +216,6 @@ bool os_sleepto_ns_fast(uint64_t time_target)
 
 	return true;
 }
-
-void os_sleep_ms(uint32_t duration)
-{
-	usleep(duration * 1000);
-}
-
-#if !defined(__APPLE__)
 
 uint64_t os_gettime_ns(void)
 {

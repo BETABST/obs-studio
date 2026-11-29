@@ -352,31 +352,33 @@ static CGSize window_geometry_in_points(CGWindowID window)
     return bounds.size;
 }
 
-API_AVAILABLE(macos(12.5)) static CGSize window_frame_pixel_size(struct screen_capture *sc,
-                                                                  CMSampleBufferRef sample_buffer)
+static bool read_video_sample_geometry(CMSampleBufferRef sample, CGSize *content_size, double *scale)
 {
-    // Track source window geometry in desktop points. ContentRect and ContentScale describe the output surface.
-    uint64_t now = os_gettime_ns();
-    if (now >= sc->next_window_geometry_refresh) {
-        CGSize points = window_geometry_in_points(sc->window);
-        if (points.width > 0.0 && points.height > 0.0)
-            sc->window_points = points;
-        sc->next_window_geometry_refresh = now + NSEC_PER_SEC / 4;
-    }
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    if (!attachments || !CFArrayGetCount(attachments))
+        return true;
+    CFDictionaryRef frame = CFArrayGetValueAtIndex(attachments, 0);
 
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample_buffer, false);
-    if (attachments && CFArrayGetCount(attachments)) {
-        CFDictionaryRef frame = CFArrayGetValueAtIndex(attachments, 0);
-        CFNumberRef scale_value = CFDictionaryGetValue(frame, SCStreamFrameInfoScaleFactor);
-        double scale = 0.0;
-        if (scale_value && CFGetTypeID(scale_value) == CFNumberGetTypeID() &&
-            CFNumberGetValue(scale_value, kCFNumberDoubleType, &scale) && isfinite(scale) && scale >= 1.0 &&
-            scale <= 4.0) {
-            sc->window_native_scale = scale;
-        }
-    }
+    CFNumberRef status = CFDictionaryGetValue(frame, SCStreamFrameInfoStatus);
+    int64_t frame_status;
+    if (status && CFGetTypeID(status) == CFNumberGetTypeID() &&
+        CFNumberGetValue(status, kCFNumberSInt64Type, &frame_status) && frame_status != SCFrameStatusComplete)
+        return false;
 
-    return window_resolution_target(sc->resolution_mode, sc->window_points, sc->window_native_scale);
+    CFDictionaryRef rect = CFDictionaryGetValue(frame, SCStreamFrameInfoContentRect);
+    CGRect content = CGRectZero;
+    if (rect && CFGetTypeID(rect) == CFDictionaryGetTypeID() &&
+        CGRectMakeWithDictionaryRepresentation(rect, &content) &&
+        isfinite(content.size.width) && isfinite(content.size.height) &&
+        content.size.width > 0 && content.size.height > 0)
+        *content_size = content.size;
+
+    CFNumberRef factor = CFDictionaryGetValue(frame, SCStreamFrameInfoScaleFactor);
+    double value;
+    if (factor && CFGetTypeID(factor) == CFNumberGetTypeID() &&
+        CFNumberGetValue(factor, kCFNumberDoubleType, &value) && isfinite(value) && value >= 1.0 && value <= 4.0)
+        *scale = value;
+    return true;
 }
 
 API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture *sc, CMSampleBufferRef sample_buffer)
@@ -386,21 +388,52 @@ API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture
     if (!frame_surface)
         return;
 
-    if (pthread_mutex_lock(&sc->mutex))
+    CGSize content_size = CGSizeZero;
+    double sample_scale = 0;
+    if (!read_video_sample_geometry(sample_buffer, &content_size, &sample_scale))
         return;
-    CGSize dimensions = sc->capture_type == ScreenCaptureWindowStream
-        ? window_frame_pixel_size(sc, sample_buffer)
-        : CGSizeMake((CGFloat) CVPixelBufferGetWidth(image_buffer), (CGFloat) CVPixelBufferGetHeight(image_buffer));
 
+    const bool window = sc->capture_type == ScreenCaptureWindowStream;
+    CGSize points = sc->window_points;
+    CGSize dimensions;
+    if (window) {
+        // The serial callback owns the metadata cache. The renderer reads the published points under the frame mutex.
+        bool content_changed = content_size.width > 0 &&
+            (fabs(content_size.width - sc->last_sample_content_size.width) > 0.5 ||
+             fabs(content_size.height - sc->last_sample_content_size.height) > 0.5);
+        bool scale_changed = sample_scale > 0 && fabs(sample_scale - sc->last_sample_scale) > 0.001;
+        if (points.width <= 0 || points.height <= 0 || content_changed || scale_changed) {
+            CGSize updated = window_geometry_in_points(sc->window);
+            if (updated.width > 0 && updated.height > 0) {
+                points = updated;
+                if (content_size.width > 0)
+                    sc->last_sample_content_size = content_size;
+                if (sample_scale > 0)
+                    sc->last_sample_scale = sample_scale;
+            }
+        }
+        if (sample_scale > 0)
+            sc->window_native_scale = sample_scale;
+        dimensions = window_resolution_target(sc->resolution_mode, points, sc->window_native_scale);
+    } else {
+        dimensions = CGSizeMake((CGFloat) CVPixelBufferGetWidth(image_buffer),
+                                (CGFloat) CVPixelBufferGetHeight(image_buffer));
+    }
+
+    CFRetain(frame_surface);
+    IOSurfaceIncrementUseCount(frame_surface);
+    if (pthread_mutex_lock(&sc->mutex)) {
+        mac_iosurface_release(frame_surface);
+        return;
+    }
     bool resize = isfinite(dimensions.width) && isfinite(dimensions.height) && dimensions.width > 0 &&
                   dimensions.height > 0 && !CGSizeEqualToSize(sc->frame.size, dimensions);
     if (resize)
         sc->frame.size = dimensions;
-
+    if (window)
+        sc->window_points = points;
     IOSurfaceRef prev_current = sc->current;
     sc->current = frame_surface;
-    CFRetain(frame_surface);
-    IOSurfaceIncrementUseCount(frame_surface);
     pthread_mutex_unlock(&sc->mutex);
     mac_iosurface_release(prev_current);
 

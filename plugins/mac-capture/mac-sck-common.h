@@ -59,7 +59,8 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     WindowResolutionMode resolution_mode;
     CGSize window_points;
     double window_native_scale;
-    uint64_t next_window_geometry_refresh;
+    CGSize last_sample_content_size;
+    double last_sample_scale;
 
     NSRect frame;
     bool hide_cursor;

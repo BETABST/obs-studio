@@ -17,6 +17,8 @@
 
 #include "gl-subsystem.h"
 #include <OpenGL/OpenGL.h>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
 
 #import <Cocoa/Cocoa.h>
 #import <AppKit/AppKit.h>
@@ -25,21 +27,24 @@ struct gl_windowinfo {
     NSView *view;
     NSOpenGLContext *context;
     gs_texture_t *texture;
-    GLuint fbo;
+    gs_texture_t *textures[2];
+    GLuint fbos[2];
+    unsigned int back_index;
+    int reading_index;
+    GLsync pending_fence;
+    GLsync read_fences[2];
+    uint32_t pending_width;
+    uint32_t pending_height;
+    bool present_scheduled;
+    bool shutting_down;
+    pthread_mutex_t present_mutex;
+    dispatch_queue_t present_queue;
+    dispatch_block_t drawable_update;
 };
 
 struct gl_platform {
     NSOpenGLContext *context;
 };
-
-typedef struct {
-    gs_swapchain_t *swapchain;
-    NSOpenGLContext *platformContext;
-    NSOpenGLContext *swapchainContext;
-    GLuint frameBufferObjectId;
-    enum gs_color_format textureFormat;
-    NSSize textureSize;
-} OBSFrameBufferUpdateData;
 
 static NSOpenGLContext *gl_context_create(NSOpenGLContext *share)
 {
@@ -102,112 +107,168 @@ void gl_platform_destroy(struct gl_platform *platform)
     bfree(platform);
 }
 
-bool gl_platform_init_swapchain(struct gs_swap_chain *swap)
+static void drain_present_queue(struct gl_windowinfo *info, bool shutdown)
 {
-    NSOpenGLContext *platformContext = swap->device->plat->context;
-    NSOpenGLContext *swapContext = gl_context_create(platformContext);
+    pthread_mutex_lock(&info->present_mutex);
+    info->shutting_down = shutdown;
+    GLsync pending = info->pending_fence;
+    info->pending_fence = NULL;
+    pthread_mutex_unlock(&info->present_mutex);
+    if (pending)
+        glDeleteSync(pending);
+    dispatch_sync(info->present_queue, ^{});
+}
 
-    BOOL hasFrameBuffer = NO;
-
-    if (swapContext) {
-        CGLContextObj platformContextObj = platformContext.CGLContextObj;
-        CGLContextObj swapContextObj = nil;
-
-        CGLLockContext(platformContextObj);
-
-        [platformContext makeCurrentContext];
-
-        struct gs_init_data *initData = &swap->info;
-        gs_texture_t *framebufferTexture = device_texture_create(swap->device, initData->cx, initData->cy,
-                                                                 initData->format, 1, NULL, GS_RENDER_TARGET);
-
-        if (!framebufferTexture) {
-            blog(LOG_ERROR, "gl_platform_init_swapchain: Unable to generate backing texture for frame buffer.");
-            goto init_swapchain_cleanup;
+static void delete_present_buffers(struct gl_windowinfo *info)
+{
+    for (size_t i = 0; i < 2; ++i) {
+        if (info->read_fences[i]) {
+            glWaitSync(info->read_fences[i], 0, GL_TIMEOUT_IGNORED);
+            glDeleteSync(info->read_fences[i]);
+            info->read_fences[i] = NULL;
         }
-        glFlush();
+        gs_texture_destroy(info->textures[i]);
+        info->textures[i] = NULL;
+    }
+    info->texture = NULL;
+}
 
-        [NSOpenGLContext clearCurrentContext];
+static void cancel_drawable_update(struct gl_windowinfo *info)
+{
+    if (info->drawable_update) {
+        dispatch_block_cancel(info->drawable_update);
+        Block_release(info->drawable_update);
+        info->drawable_update = NULL;
+    }
+}
 
-        swapContextObj = swapContext.CGLContextObj;
-        CGLLockContext(swapContextObj);
+static void request_drawable_update(struct gl_windowinfo *info)
+{
+    cancel_drawable_update(info);
+    NSOpenGLContext *context = info->context;
+    // AppKit requires drawable geometry updates on the main thread when the context has a view.
+    // Capture only the context so the task never dereferences an OBS swapchain after it is destroyed.
+    dispatch_block_t update = ^{
+        CGLContextObj context_obj = context.CGLContextObj;
+        CGLLockContext(context_obj);
+        [context update];
+        CGLUnlockContext(context_obj);
+    };
+    if (NSThread.isMainThread) {
+        update();
+    } else {
+        info->drawable_update = dispatch_block_create(0, update);
+        dispatch_async(dispatch_get_main_queue(), info->drawable_update);
+    }
+}
 
-        [swapContext makeCurrentContext];
+static bool updateSwapchainFramebuffer(gs_swapchain_t *swap)
+{
+    struct gl_windowinfo *info = swap->wi;
+    const uint32_t width = swap->info.cx;
+    const uint32_t height = swap->info.cy;
+    if (!width || !height)
+        return false;
 
-#pragma clang diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-        [swapContext setView:swap->wi->view];
-#pragma clang diagnostic pop
+    drain_present_queue(info, false);
 
-        GLint swapInterval = 0;
-        [swapContext setValues:&swapInterval forParameter:NSOpenGLContextParameterSwapInterval];
-
-        GLuint framebufferObjectId = 0;
-        BOOL hasGeneratedFramebuffer = gl_gen_framebuffers(1, &framebufferObjectId);
-        BOOL hasBoundFrameBuffer = gl_bind_framebuffer(GL_FRAMEBUFFER, framebufferObjectId);
-
-        if (!(hasGeneratedFramebuffer && hasBoundFrameBuffer)) {
-            goto init_swapchain_cleanup;
+    gs_texture_t *textures[2] = {0};
+    GLuint fbos[2] = {0};
+    for (size_t i = 0; i < 2; ++i) {
+        textures[i] = device_texture_create(swap->device, width, height, swap->info.format, 1, NULL, GS_RENDER_TARGET);
+        if (!textures[i]) {
+            gs_texture_destroy(textures[0]);
+            gs_texture_destroy(textures[1]);
+            blog(LOG_ERROR, "Unable to allocate OpenGL preview backing textures");
+            return false;
         }
+    }
+    glFlush();
 
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, framebufferTexture->texture, 0);
-        BOOL hasBoundFramebufferTexture = gl_success("glFrameBufferTexture2D");
+    NSOpenGLContext *context = info->context;
+    CGLContextObj context_obj = context.CGLContextObj;
+    CGLLockContext(context_obj);
+    [context makeCurrentContext];
 
-        if (!hasBoundFramebufferTexture) {
-            goto init_swapchain_cleanup;
-        }
+    bool ready = gl_gen_framebuffers(2, fbos);
+    for (size_t i = 0; ready && i < 2; ++i) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i]->texture, 0);
+        ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (ready)
+        gl_delete_framebuffers(2, info->fbos);
+    else
+        gl_delete_framebuffers(2, fbos);
+    glFlush();
+    [swap->device->plat->context makeCurrentContext];
+    CGLUnlockContext(context_obj);
 
-        glFlush();
-        gl_bind_framebuffer(GL_FRAMEBUFFER, 0);
-
-        hasFrameBuffer = YES;
-        swap->wi->context = swapContext;
-        swap->wi->fbo = framebufferObjectId;
-        swap->wi->texture = framebufferTexture;
-
-init_swapchain_cleanup:
-        [NSOpenGLContext clearCurrentContext];
-        if (swapContextObj) {
-            CGLUnlockContext(swapContextObj);
-        }
-        CGLUnlockContext(platformContextObj);
+    if (!ready) {
+        gs_texture_destroy(textures[0]);
+        gs_texture_destroy(textures[1]);
+        blog(LOG_ERROR, "Unable to attach OpenGL preview framebuffers");
+        return false;
     }
 
-    return (swapContext && hasFrameBuffer);
+    if (swap->device->cur_swap == swap)
+        device_set_render_target(swap->device, textures[0], NULL);
+    delete_present_buffers(info);
+    memcpy(info->fbos, fbos, sizeof(fbos));
+    memcpy(info->textures, textures, sizeof(textures));
+    info->back_index = 0;
+    info->texture = textures[0];
+    request_drawable_update(info);
+    return true;
+}
+
+bool gl_platform_init_swapchain(struct gs_swap_chain *swap)
+{
+    struct gl_windowinfo *info = swap->wi;
+    NSOpenGLContext *context = gl_context_create(swap->device->plat->context);
+    if (!context)
+        return false;
+
+    info->context = context;
+    CGLContextObj context_obj = context.CGLContextObj;
+    CGLLockContext(context_obj);
+#pragma clang diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    [context setView:info->view];
+#pragma clang diagnostic pop
+    GLint swap_interval = 0;
+    [context setValues:&swap_interval forParameter:NSOpenGLContextParameterSwapInterval];
+    CGLUnlockContext(context_obj);
+
+    return updateSwapchainFramebuffer(swap);
 }
 
 void gl_platform_cleanup_swapchain(struct gs_swap_chain *swap)
 {
-    NSOpenGLContext *platformContext = swap->device->plat->context;
-    NSOpenGLContext *swapContext = swap->wi->context;
-    gs_texture_t *framebufferTexture = swap->wi->texture;
-    GLuint framebufferObjectId = swap->wi->fbo;
+    struct gl_windowinfo *info = swap->wi;
+    if (!info || !info->context)
+        return;
 
-    if (platformContext && swapContext) {
-        CGLContextObj platformContextObj = platformContext.CGLContextObj;
-        CGLLockContext(platformContextObj);
-        CGLContextObj swapContextObj = swapContext.CGLContextObj;
-        CGLLockContext(swapContextObj);
+    cancel_drawable_update(info);
+    drain_present_queue(info, true);
+    NSOpenGLContext *context = info->context;
+    CGLContextObj context_obj = context.CGLContextObj;
+    CGLLockContext(context_obj);
+    [context makeCurrentContext];
+    gl_delete_framebuffers(2, info->fbos);
+    glFlush();
+    if (NSThread.isMainThread)
+        [context clearDrawable];
+    [swap->device->plat->context makeCurrentContext];
+    CGLUnlockContext(context_obj);
 
-        [swapContext makeCurrentContext];
-
-        gl_delete_framebuffers(1, &framebufferObjectId);
-        glFlush();
-        [NSOpenGLContext clearCurrentContext];
-
-        CGLUnlockContext(swapContextObj);
-
-        [platformContext makeCurrentContext];
-        gs_texture_destroy(framebufferTexture);
-        glFlush();
-        [NSOpenGLContext clearCurrentContext];
-
-        CGLUnlockContext(platformContextObj);
-
-        swap->wi->fbo = 0;
-        swap->wi->texture = NULL;
-        swap->wi->context = nil;
-    }
+    if (swap->device->cur_render_target &&
+        (swap->device->cur_render_target == info->textures[0] || swap->device->cur_render_target == info->textures[1]))
+        device_set_render_target(swap->device, NULL, NULL);
+    delete_present_buffers(info);
+    [context release];
+    info->context = nil;
 }
 
 struct gl_windowinfo *gl_windowinfo_create(const struct gs_init_data *info)
@@ -228,9 +289,15 @@ struct gl_windowinfo *gl_windowinfo_create(const struct gs_init_data *info)
     }
 
     struct gl_windowinfo *windowInfo = bzalloc(sizeof(struct gl_windowinfo));
-
+    if (pthread_mutex_init(&windowInfo->present_mutex, NULL) != 0) {
+        bfree(windowInfo);
+        return NULL;
+    }
+    dispatch_queue_attr_t attributes =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    windowInfo->present_queue = dispatch_queue_create("org.obsproject.opengl.present", attributes);
+    windowInfo->reading_index = -1;
     windowInfo->view = projectorView;
-
     return windowInfo;
 }
 
@@ -239,116 +306,15 @@ void gl_windowinfo_destroy(struct gl_windowinfo *windowInfo)
     if (!windowInfo)
         return;
 
-    windowInfo->view = nil;
+    dispatch_release(windowInfo->present_queue);
+    pthread_mutex_destroy(&windowInfo->present_mutex);
     bfree(windowInfo);
-}
-
-void updateSwapchainFramebuffer(gs_device_t *device, OBSFrameBufferUpdateData updateData)
-{
-    if (!(device && updateData.swapchain)) {
-        return;
-    }
-
-    NSOpenGLContext *platformContext = updateData.platformContext;
-    NSOpenGLContext *swapContext = updateData.swapchainContext;
-
-    CGLContextObj platformContextObj = platformContext.CGLContextObj;
-    CGLLockContext(platformContextObj);
-
-    CGLContextObj swapContextObj = swapContext.CGLContextObj;
-    CGLLockContext(swapContextObj);
-
-    [swapContext makeCurrentContext];
-    [swapContext update];
-
-    gs_texture_t *framebufferTexture = device_texture_create(device, updateData.textureSize.width,
-                                                             updateData.textureSize.height, updateData.textureFormat, 1,
-                                                             NULL, GS_RENDER_TARGET);
-
-    if (!framebufferTexture) {
-        blog(LOG_ERROR, "gl_update (deferred): Unable to generate backing texture for frame buffer.");
-
-        goto updateSwapchainCleanup;
-    }
-
-    BOOL hasBoundFramebuffer = gl_bind_framebuffer(GL_FRAMEBUFFER, updateData.frameBufferObjectId);
-
-    if (!hasBoundFramebuffer) {
-        goto updateSwapchainCleanup;
-    }
-
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, framebufferTexture->texture, 0);
-    BOOL hasBoundFramebufferTexture = gl_success("glFrameBufferTexture2D");
-
-    if (!hasBoundFramebufferTexture) {
-        GLenum framebufferStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-
-        if (framebufferStatus != GL_FRAMEBUFFER_COMPLETE) {
-            switch (framebufferStatus) {
-                case GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT:
-                    blog(LOG_ERROR, "gl_update (deferred): Framebuffer object attachment is not complete.");
-                    goto updateSwapchainCleanup;
-                case GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT:
-                    blog(LOG_ERROR, "gl_update (deferred): Framebuffer object attachment is missing.");
-                    goto updateSwapchainCleanup;
-                default:
-                    blog(LOG_ERROR, "gl_update (deferred): Framebuffer object is incomplete.");
-                    goto updateSwapchainCleanup;
-            }
-        }
-
-        goto updateSwapchainCleanup;
-    }
-
-    gl_bind_framebuffer(GL_FRAMEBUFFER, 0);
-
-    glFlush();
-
-    gs_swapchain_t *currentSwapchain = updateData.swapchain;
-
-    if (currentSwapchain && currentSwapchain->wi && currentSwapchain->wi->texture) {
-        gs_texture_t *priorFramebufferTexture = currentSwapchain->wi->texture;
-        currentSwapchain->wi->texture = framebufferTexture;
-        gs_texture_destroy(priorFramebufferTexture);
-    }
-
-updateSwapchainCleanup:
-    [NSOpenGLContext clearCurrentContext];
-
-    CGLUnlockContext(swapContextObj);
-    CGLUnlockContext(platformContextObj);
 }
 
 void gl_update(gs_device_t *device)
 {
-    if (!(device && device->cur_swap)) {
-        return;
-    }
-
-    gs_swapchain_t *currentSwapchain = device->cur_swap;
-
-    NSOpenGLContext *platformContext = device->plat->context;
-    NSOpenGLContext *swapContext = currentSwapchain->wi->context;
-
-    OBSFrameBufferUpdateData updateData = {.swapchain = currentSwapchain,
-                                           .platformContext = platformContext,
-                                           .swapchainContext = swapContext,
-                                           .frameBufferObjectId = currentSwapchain->wi->fbo,
-                                           .textureFormat = currentSwapchain->info.format,
-                                           .textureSize =
-                                               NSMakeSize(currentSwapchain->info.cx, currentSwapchain->info.cy)};
-
-    if (platformContext && swapContext) {
-        [platformContext retain];
-        [swapContext retain];
-
-        dispatch_async(dispatch_get_main_queue(), ^() {
-            updateSwapchainFramebuffer(device, updateData);
-
-            [swapContext release];
-            [platformContext release];
-        });
-    }
+    if (device && device->cur_swap)
+        updateSwapchainFramebuffer(device->cur_swap);
 }
 
 void gl_clear_context(gs_device_t *device __unused)
@@ -399,55 +365,107 @@ bool device_is_present_ready(gs_device_t *device __unused)
     return true;
 }
 
+static void present_queued_frames(struct gl_windowinfo *info)
+{
+    NSOpenGLContext *context = info->context;
+    CGLContextObj context_obj = context.CGLContextObj;
+    for (;;) {
+        pthread_mutex_lock(&info->present_mutex);
+        GLsync pending = info->pending_fence;
+        if (!pending || info->shutting_down) {
+            info->present_scheduled = false;
+            pthread_mutex_unlock(&info->present_mutex);
+            return;
+        }
+        unsigned int index = info->back_index ^ 1u;
+        const uint32_t width = info->pending_width;
+        const uint32_t height = info->pending_height;
+        info->pending_fence = NULL;
+        info->reading_index = (int) index;
+        pthread_mutex_unlock(&info->present_mutex);
+
+        @autoreleasepool {
+            CGLLockContext(context_obj);
+            [context makeCurrentContext];
+            glWaitSync(pending, 0, GL_TIMEOUT_IGNORED);
+            glDeleteSync(pending);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, info->fbos[index]);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            glBlitFramebuffer(0, 0, gs_texture_get_width(info->textures[index]),
+                              gs_texture_get_height(info->textures[index]), 0, height, width, 0, GL_COLOR_BUFFER_BIT,
+                              GL_NEAREST);
+            bool blitted = gl_success("glBlitFramebuffer");
+
+            // The presentation context has finished submitting reads from this slot. Publish a GPU fence before
+            // releasing the slot so rendering can reuse it while flushBuffer waits for the drawable.
+            GLsync read_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (read_fence)
+                glFlush();
+            else
+                glFinish();
+
+            pthread_mutex_lock(&info->present_mutex);
+            info->read_fences[index] = read_fence;
+            info->reading_index = -1;
+            pthread_mutex_unlock(&info->present_mutex);
+
+            if (blitted)
+                [context flushBuffer];
+            [NSOpenGLContext clearCurrentContext];
+            CGLUnlockContext(context_obj);
+        }
+    }
+}
+
 void device_present(gs_device_t *device)
 {
-    if (!device) {
-        blog(LOG_ERROR, "device_present: Called without valid device reference");
+    if (!device || !device->cur_swap)
+        return;
+
+    const gs_swapchain_t *swap = device->cur_swap;
+    struct gl_windowinfo *info = swap->wi;
+    const unsigned int next_back = info->back_index ^ 1u;
+    pthread_mutex_lock(&info->present_mutex);
+    bool slot_busy = info->reading_index == (int) next_back;
+    pthread_mutex_unlock(&info->present_mutex);
+    if (slot_busy)
+        return;
+
+    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!fence)
+        return;
+    glFlush();
+
+    pthread_mutex_lock(&info->present_mutex);
+    if (info->reading_index == (int) next_back) {
+        // The queue took the older frame while we were submitting this one. Keep rendering in the current slot.
+        pthread_mutex_unlock(&info->present_mutex);
+        glDeleteSync(fence);
         return;
     }
 
-    if (!(device->cur_swap && device->cur_swap->wi && device->cur_swap->wi->context)) {
-        blog(LOG_ERROR, "device_present: Called without valid window info or NSOpenGLContext");
-        return;
+    GLsync superseded = info->pending_fence;
+    GLsync read_fence = info->read_fences[next_back];
+    info->read_fences[next_back] = NULL;
+    info->pending_fence = fence;
+    info->pending_width = swap->info.cx;
+    info->pending_height = swap->info.cy;
+    info->back_index = next_back;
+    info->texture = info->textures[next_back];
+    bool schedule = !info->present_scheduled;
+    info->present_scheduled = true;
+    pthread_mutex_unlock(&info->present_mutex);
+
+    if (superseded)
+        glDeleteSync(superseded);
+    if (read_fence) {
+        glWaitSync(read_fence, 0, GL_TIMEOUT_IGNORED);
+        glDeleteSync(read_fence);
     }
+    device_set_render_target(device, info->texture, NULL);
 
-    gs_swapchain_t *currentSwapchain = device->cur_swap;
-    struct gl_windowinfo *info = currentSwapchain->wi;
-
-    glFlush();
-
-    NSOpenGLContext *currentContext = NSOpenGLContext.currentContext;
-    NSOpenGLContext *swapChainContext = info->context;
-    CGLContextObj swapChainContextObj = [swapChainContext CGLContextObj];
-
-    [NSOpenGLContext clearCurrentContext];
-    CGLLockContext(swapChainContextObj);
-    [swapChainContext makeCurrentContext];
-
-    bool hasBoundReadFramebuffer = gl_bind_framebuffer(GL_READ_FRAMEBUFFER, info->fbo);
-    bool hasBoundDrawFramebuffer = gl_bind_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
-
-    if (!(hasBoundReadFramebuffer && hasBoundDrawFramebuffer)) {
-        goto device_present_cleanup;
-    }
-
-    const UInt32 width = currentSwapchain->info.cx;
-    const UInt32 height = currentSwapchain->info.cy;
-
-    glBlitFramebuffer(0, 0, width, height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    bool didBlitFramebuffer = gl_success("glBlitFramebuffer");
-
-    if (!didBlitFramebuffer) {
-        goto device_present_cleanup;
-    }
-
-    [swapChainContext flushBuffer];
-    glFlush();
-
-device_present_cleanup:
-    CGLUnlockContext(swapChainContextObj);
-    [NSOpenGLContext clearCurrentContext];
-    [currentContext makeCurrentContext];
+    if (schedule)
+        dispatch_async(info->present_queue, ^{ present_queued_frames(info); });
 }
 
 bool device_is_monitor_hdr(gs_device_t *device __unused, void *monitor __unused)

@@ -1,4 +1,5 @@
 #include "mac-sck-common.h"
+#include "mac-sck-frame-pacing.h"
 #include "window-utils.h"
 
 #include <graphics/vec2.h>
@@ -116,7 +117,7 @@ static ScreenCaptureFramePacing screen_frame_pacing(obs_data_t *settings)
 
 static int32_t screen_refresh_rate(CGDirectDisplayID target)
 {
-    int32_t rate = 120;
+    int32_t rate = 0;
     for (NSScreen *screen in NSScreen.screens) {
         CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
         if (target && display != target)
@@ -125,7 +126,7 @@ static int32_t screen_refresh_rate(CGDirectDisplayID target)
         if (maximum > rate && maximum <= INT32_MAX)
             rate = (int32_t) maximum;
     }
-    return rate;
+    return rate > 0 ? rate : 60;
 }
 
 API_AVAILABLE(macos(12.5))
@@ -136,10 +137,8 @@ static void configure_frame_pacing(struct screen_capture *sc, CGDirectDisplayID 
     struct obs_video_info video = {0};
     bool has_video = obs_get_video_info(&video) && video.fps_num && video.fps_den && video.fps_num <= INT32_MAX;
     CMTime interval = has_video ? CMTimeMake(video.fps_den, (int32_t) video.fps_num) : CMTimeMake(1, 60);
-    if (sc->frame_pacing == ScreenCaptureHighRefresh) {
-        CMTime display_interval = CMTimeMake(1, screen_refresh_rate(target));
-        if (CMTimeCompare(display_interval, interval) < 0)
-            interval = display_interval;
+    if (sc->frame_pacing == ScreenCaptureHighRefresh && has_video) {
+        interval = screen_capture_harmonic_interval(video.fps_num, video.fps_den, screen_refresh_rate(target));
     } else if (legacy) {
         interval = CMTimeMultiplyByFloat64(interval, 0.9);
     }
@@ -163,7 +162,8 @@ static void configure_window_resolution(struct screen_capture *sc, SCContentFilt
 {
     sc->window_points = bounds.size;
     sc->window_native_scale = display_backing_scale(display);
-    sc->next_window_geometry_refresh = 0;
+    sc->last_sample_content_size = CGSizeZero;
+    sc->last_sample_scale = 0;
     if (@available(macOS 14.0, *)) {
         float scale = filter.pointPixelScale;
         if (isfinite(scale) && scale >= 1.0f)

@@ -30,7 +30,9 @@
 #include <CoreServices/CoreServices.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
@@ -41,6 +43,71 @@
 uint64_t os_gettime_ns(void)
 {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static mach_timebase_info_data_t g_mach_tb = {0, 0};
+static pthread_once_t g_mach_tb_once = PTHREAD_ONCE_INIT;
+static __thread bool g_rt_thread_configured = false;
+
+static void init_mach_timebase(void)
+{
+    mach_timebase_info(&g_mach_tb);
+}
+
+static inline void ensure_realtime_thread_policy(void)
+{
+    if (g_rt_thread_configured)
+        return;
+    pthread_once(&g_mach_tb_once, init_mach_timebase);
+    if (g_mach_tb.numer && g_mach_tb.denom) {
+        double ns_to_abs = (double) g_mach_tb.denom / (double) g_mach_tb.numer;
+        thread_time_constraint_policy_data_t policy;
+        policy.period = (uint32_t) (16666667.0 * ns_to_abs);
+        policy.computation = (uint32_t) (3000000.0 * ns_to_abs);
+        policy.constraint = (uint32_t) (16666667.0 * ns_to_abs);
+        policy.preemptible = TRUE;
+        thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                          (thread_policy_t) &policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    }
+    g_rt_thread_configured = true;
+}
+
+bool os_sleepto_ns(uint64_t time_target)
+{
+    ensure_realtime_thread_policy();
+    uint64_t current = os_gettime_ns();
+    if (time_target < current)
+        return false;
+
+    const uint64_t spin_slack_ns = 250000ULL;
+    if (time_target - current > spin_slack_ns && g_mach_tb.numer && g_mach_tb.denom) {
+        uint64_t wake_ns = time_target - spin_slack_ns;
+        uint64_t wake_abs = (uint64_t) (((__uint128_t) wake_ns * g_mach_tb.denom) / g_mach_tb.numer);
+        mach_wait_until(wake_abs);
+    }
+
+    while (os_gettime_ns() < time_target) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#else
+        __asm__ volatile("pause");
+#endif
+    }
+    return true;
+}
+
+bool os_sleepto_ns_fast(uint64_t time_target)
+{
+    ensure_realtime_thread_policy();
+    uint64_t current = os_gettime_ns();
+    if (time_target < current)
+        return false;
+
+    if (g_mach_tb.numer && g_mach_tb.denom) {
+        uint64_t wake_abs = (uint64_t) (((__uint128_t) time_target * g_mach_tb.denom) / g_mach_tb.numer);
+        mach_wait_until(wake_abs);
+    }
+    return true;
 }
 
 /* gets the location [domain mask]/Library/Application Support/[name] */
