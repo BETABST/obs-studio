@@ -10,6 +10,7 @@
 
 API_AVAILABLE(macos(12.5)) static void destroy_screen_stream(struct screen_capture *sc)
 {
+    screen_capture_stop_target_keepalive(sc);
     bool main_audio = sc->capture_audio && !sc->audio_disp;
     screen_capture_stop_stream(sc, sc->audio_disp, false, true);
     screen_capture_stop_stream(sc, sc->disp, true, main_audio);
@@ -282,6 +283,7 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
                 sc->window = target_window.windowID;
             }
             save_window_identity(sc, target_window);
+            sc->target_application_pid = target_window.owningApplication.processID;
             content_filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target_window];
 
             CGRect bounds = target_window.frame;
@@ -352,6 +354,9 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
         os_atomic_set_bool(&sc->capture_failed, true);
         return true;
     }
+
+    if (sc->capture_type == ScreenCaptureWindowStream || sc->capture_type == ScreenCaptureApplicationStream)
+        screen_capture_start_target_keepalive(sc, sc->target_application_pid);
 
     if (@available(macOS 13.0, *)) {
         if (window_desktop_audio && !start_window_desktop_audio(sc))
@@ -519,7 +524,6 @@ API_AVAILABLE(macos(12.5)) static void schedule_capture_reconnect(struct screen_
     CGWindowID window_id = sc->window;
     pid_t application_pid = sc->target_application_pid;
     bool failed = os_atomic_load_bool(&sc->capture_failed) || !sc->disp;
-    BOOL on_screen_only = !sc->show_hidden_windows;
     NSString *application = [[sc->application_id copy] autorelease];
     bool configured = type == ScreenCaptureWindowStream
         ? (window_id != kCGNullWindowID || sc->window_bundle_id.length || sc->window_owner_name.length)
@@ -553,7 +557,7 @@ API_AVAILABLE(macos(12.5)) static void schedule_capture_reconnect(struct screen_
                 return;
             }
 
-            [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:on_screen_only
+            [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
                 completionHandler:^(SCShareableContent *content, NSError *error) {
                     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                         @autoreleasepool {
@@ -692,7 +696,7 @@ static void sck_video_capture_defaults(obs_data_t *settings)
     obs_data_set_default_bool(settings, "show_cursor", true);
     obs_data_set_default_bool(settings, "hide_obs", false);
     obs_data_set_default_bool(settings, "show_empty_names", false);
-    obs_data_set_default_bool(settings, "show_hidden_windows", false);
+    obs_data_set_default_bool(settings, "show_hidden_windows", true);
     obs_data_set_default_bool(settings, "capture_audio", false);
     obs_data_set_default_bool(settings, "window_audio_app_only", true);
     window_corner_defaults(settings);

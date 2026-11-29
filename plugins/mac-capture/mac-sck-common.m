@@ -1,6 +1,97 @@
 #include "mac-sck-common.h"
 #include <util/platform.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <spawn.h>
+
+extern char **environ;
+
+void screen_capture_stop_target_keepalive(struct screen_capture *sc)
+{
+    if (!sc || sc->keepalive_pid <= 0)
+        return;
+
+    pid_t pid = sc->keepalive_pid;
+    sc->keepalive_pid = 0;
+    sc->keepalive_target_pid = 0;
+
+    kill(pid, SIGTERM);
+    int status = 0;
+    if (waitpid(pid, &status, WNOHANG) == 0) {
+        usleep(5000);
+        if (waitpid(pid, &status, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+        }
+    }
+}
+
+void screen_capture_start_target_keepalive(struct screen_capture *sc, pid_t target_pid)
+{
+    if (!sc)
+        return;
+    if (target_pid <= 1 || target_pid == getpid()) {
+        screen_capture_stop_target_keepalive(sc);
+        return;
+    }
+    if (sc->keepalive_pid > 0 && sc->keepalive_target_pid == target_pid) {
+        if (kill(sc->keepalive_pid, 0) == 0)
+            return;
+    }
+    screen_capture_stop_target_keepalive(sc);
+
+    char pid_buf[32];
+    snprintf(pid_buf, sizeof(pid_buf), "%d", (int) target_pid);
+    char *argv[] = {"/usr/bin/caffeinate", "-i", "-m", "-w", pid_buf, NULL};
+
+    pid_t child = 0;
+    if (posix_spawn(&child, "/usr/bin/caffeinate", NULL, NULL, argv, environ) == 0 && child > 0) {
+        sc->keepalive_pid = child;
+        sc->keepalive_target_pid = target_pid;
+        MACCAP_LOG(LOG_INFO, "Started Stage Manager background keepalive (caffeinate pid=%d) for target pid=%d",
+                   (int) child, (int) target_pid);
+    }
+}
+
+static bool is_window_manager_app(SCRunningApplication *app)
+{
+    if (!app)
+        return false;
+    NSString *bundle = app.bundleIdentifier ?: @"";
+    NSString *name = app.applicationName ?: @"";
+    return [bundle isEqualToString:@"com.apple.WindowManager"] || [name isEqualToString:@"WindowManager"];
+}
+
+bool screen_capture_is_stage_manager_proxy_window(SCWindow *window, NSArray<SCWindow *> *all_windows)
+{
+    if (!window)
+        return true;
+    SCRunningApplication *app = window.owningApplication;
+    if (is_window_manager_app(app))
+        return true;
+
+    CGRect frame = window.frame;
+    if (frame.size.width <= 0 || frame.size.height <= 0)
+        return true;
+
+    // Stage Manager left/right strip thumbnail proxy shells have small bounds (<= 260x260)
+    // that exactly overlap a com.apple.WindowManager strip card window.
+    if (frame.size.width <= 260.0 && frame.size.height <= 260.0 && all_windows) {
+        for (SCWindow *other in all_windows) {
+            if (other == window || !is_window_manager_app(other.owningApplication))
+                continue;
+            CGRect wm = other.frame;
+            if (fabs(frame.origin.x - wm.origin.x) <= 4.0 &&
+                fabs(frame.origin.y - wm.origin.y) <= 4.0 &&
+                fabs(frame.size.width - wm.size.width) <= 4.0 &&
+                fabs(frame.size.height - wm.size.height) <= 4.0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 bool is_screen_capture_available(void)
 {
@@ -154,9 +245,25 @@ void screen_capture_build_content_list(struct screen_capture *sc, bool display_c
     os_sem_wait(sc->shareable_content_available);
     [sc->shareable_content release];
     sc->shareable_content = nil;
-    BOOL onScreenWindowsOnly = (display_capture) ? NO : !sc->show_hidden_windows;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:onScreenWindowsOnly
+    // Always query with onScreenWindowsOnly:NO so windows moved to the macOS Stage Manager
+    // strip (which WindowServer marks kCGWindowIsOnscreen=0) remain discoverable and capturable.
+    (void) display_capture;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
                                                  completionHandler:new_content_received];
+}
+
+static bool is_offscreen_placeholder_window(SCWindow *window)
+{
+    if (!window || window.isOnScreen)
+        return false;
+    CGRect frame = window.frame;
+    if (window.windowLayer != 0 || frame.size.width < 160.0 || frame.size.height < 120.0)
+        return true;
+    NSString *title = window.title ?: @"";
+    if (title.length == 0 && fabs(frame.origin.x) < 1.0 &&
+        fabs(frame.size.width - 500.0) < 1.0 && fabs(frame.size.height - 500.0) < 1.0)
+        return true;
+    return false;
 }
 
 SCWindow *screen_capture_match_window(NSArray<SCWindow *> *windows, CGWindowID window_id, NSString *bundle_id,
@@ -165,16 +272,26 @@ SCWindow *screen_capture_match_window(NSArray<SCWindow *> *windows, CGWindowID w
     SCWindow *exact = nil;
     SCWindow *partial = nil;
     SCWindow *main_window = nil;
+    SCWindow *proxy_fallback = nil;
     CGFloat largest_area = 0;
     for (SCWindow *window in windows) {
         SCRunningApplication *app = window.owningApplication;
         bool same_app = bundle_id.length
             ? [app.bundleIdentifier isEqualToString:bundle_id]
             : owner_name.length && [app.applicationName isEqualToString:owner_name];
+        bool is_proxy = screen_capture_is_stage_manager_proxy_window(window, windows);
         if (window_id != kCGNullWindowID && window.windowID == window_id &&
-            (same_app || (!bundle_id.length && !owner_name.length)))
-            return window;
-        if (!same_app)
+            (same_app || (!bundle_id.length && !owner_name.length))) {
+            if (!is_proxy)
+                return window;
+            proxy_fallback = window;
+            if (!bundle_id.length && !owner_name.length) {
+                bundle_id = app.bundleIdentifier ?: @"";
+                owner_name = app.applicationName ?: @"";
+                same_app = true;
+            }
+        }
+        if (!same_app || is_proxy || is_offscreen_placeholder_window(window))
             continue;
 
         NSString *candidate_title = window.title ?: @"";
@@ -190,7 +307,7 @@ SCWindow *screen_capture_match_window(NSArray<SCWindow *> *windows, CGWindowID w
             largest_area = area;
         }
     }
-    return exact ?: partial ?: main_window;
+    return exact ?: partial ?: main_window ?: proxy_fallback;
 }
 
 bool build_display_list(struct screen_capture *sc, obs_properties_t *props)
@@ -257,18 +374,31 @@ bool build_window_list(struct screen_capture *sc, obs_properties_t *props)
     // when opening the source's properties window
     obs_property_list_add_int(window_list, " ", kCGNullWindowID);
 
+    NSArray<SCWindow *> *allWindows = sc->shareable_content.windows;
     NSPredicate *filteredWindowPredicate =
         [NSPredicate predicateWithBlock:^BOOL(SCWindow *window, NSDictionary *bindings __unused) {
+            if (window.windowID == sc->window && sc->window != kCGNullWindowID)
+                return YES;
+            if (screen_capture_is_stage_manager_proxy_window(window, allWindows))
+                return NO;
+            if (!sc->show_hidden_windows && is_offscreen_placeholder_window(window))
+                return NO;
+            if (!sc->show_hidden_windows && !window.isOnScreen &&
+                (window.windowLayer != 0 || window.frame.size.width < 160.0 || window.frame.size.height < 120.0))
+                return NO;
+
             NSString *app_name = window.owningApplication.applicationName;
             NSString *title = window.title;
             if (!sc->show_empty_names) {
-                return (app_name.length > 0) && (title.length > 0);
+                bool is_primary_app_window = (app_name.length > 0) && (window.windowLayer == 0) &&
+                                             (window.frame.size.width >= 200.0) && (window.frame.size.height >= 160.0);
+                return ((app_name.length > 0) && (title.length > 0)) || is_primary_app_window;
             } else {
                 return YES;
             }
         }];
     NSArray<SCWindow *> *filteredWindows;
-    filteredWindows = [sc->shareable_content.windows filteredArrayUsingPredicate:filteredWindowPredicate];
+    filteredWindows = [allWindows filteredArrayUsingPredicate:filteredWindowPredicate];
 
     NSArray<SCWindow *> *sortedWindows;
     sortedWindows = [filteredWindows sortedArrayUsingComparator:^NSComparisonResult(SCWindow *window, SCWindow *other) {

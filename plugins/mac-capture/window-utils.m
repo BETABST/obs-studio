@@ -27,11 +27,31 @@ static NSComparator win_info_cmp = ^(NSDictionary *o1, NSDictionary *o2) {
 
 NSArray *enumerate_windows(void)
 {
-    NSArray *arr = (NSArray *) CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    NSArray *arr = (NSArray *) CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
+                                                          kCGNullWindowID);
 
     [arr autorelease];
 
-    return [arr sortedArrayUsingComparator:win_info_cmp];
+    NSMutableArray *filtered = [NSMutableArray arrayWithCapacity:arr.count];
+    for (NSDictionary *dict in arr) {
+        NSString *owner = dict[OWNER_NAME] ?: @"";
+        if ([owner isEqualToString:@"WindowManager"])
+            continue;
+        CGRect bounds = CGRectZero;
+        NSDictionary *frame = dict[WINDOW_BOUNDS];
+        if (frame && CGRectMakeWithDictionaryRepresentation((CFDictionaryRef) frame, &bounds)) {
+            if (bounds.size.width <= 1 || bounds.size.height <= 1)
+                continue;
+            NSString *title = dict[WINDOW_NAME] ?: @"";
+            bool on_screen = [dict[(NSString *) kCGWindowIsOnscreen] boolValue];
+            if (!on_screen && title.length == 0 && fabs(bounds.origin.x) < 1.0 &&
+                fabs(bounds.size.width - 500.0) < 1.0 && fabs(bounds.size.height - 500.0) < 1.0)
+                continue;
+        }
+        [filtered addObject:dict];
+    }
+
+    return [filtered sortedArrayUsingComparator:win_info_cmp];
 }
 
 #define WAIT_TIME_MS 500

@@ -92,6 +92,8 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     CGWindowID window;
     NSString *application_id;
     pid_t target_application_pid;
+    pid_t keepalive_pid;
+    pid_t keepalive_target_pid;
     NSString *window_bundle_id;
     NSString *window_owner_name;
     NSString *window_title;
@@ -100,6 +102,12 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
 bool is_screen_capture_available(void);
 
 OSType sck_get_preferred_pixel_format(void);
+
+void screen_capture_start_target_keepalive(struct screen_capture *sc, pid_t target_pid);
+void screen_capture_stop_target_keepalive(struct screen_capture *sc);
+
+API_AVAILABLE(macos(12.5))
+bool screen_capture_is_stage_manager_proxy_window(SCWindow *window, NSArray<SCWindow *> *all_windows);
 
 API_AVAILABLE(macos(12.5))
 bool screen_capture_start_stream(struct screen_capture *sc, SCStream *stream, bool video, bool audio);
