@@ -43,7 +43,13 @@ CGSize window_resolution_target(WindowResolutionMode mode, CGSize points, double
     if (supersampling) {
         scale = fmin(scale, 4096.0 / longest_edge);
     } else if (mode == WindowResolutionRetina || mode == WindowResolutionDisplayScale) {
-        scale = fmin(scale, fmax(1.0, 4096.0 / longest_edge));
+        struct obs_video_info ovi = {0};
+        double cap = 4096.0;
+        if (obs_get_video_info(&ovi) && ovi.base_width > 0 && ovi.base_height > 0) {
+            double canvas_longest = fmax((double) ovi.base_width, (double) ovi.base_height);
+            cap = fmax(2560.0, canvas_longest);
+        }
+        scale = fmin(scale, fmax(1.0, cap / longest_edge));
     } else if (scale > UINT32_MAX / longest_edge) {
         return CGSizeZero;
     }

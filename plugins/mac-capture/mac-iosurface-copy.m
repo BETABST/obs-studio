@@ -130,14 +130,7 @@ gs_texture_t *mac_iosurface_copy_take(struct mac_iosurface_copy *copy, IOSurface
         return copy->texture;
 
     bool async_release = false;
-    if (copy->bridge_texture && !gs_texture_rebind_iosurface(copy->bridge_texture, surface)) {
-        gs_texture_destroy(copy->bridge_texture);
-        copy->bridge_texture = NULL;
-    }
-    if (!copy->bridge_texture)
-        copy->bridge_texture = gs_texture_create_from_iosurface(surface);
-
-    gs_texture_t *bridge = copy->bridge_texture;
+    gs_texture_t *bridge = gs_texture_create_from_iosurface(surface);
     if (bridge) {
         uint32_t width = gs_texture_get_width(bridge);
         uint32_t height = gs_texture_get_height(bridge);
@@ -147,6 +140,7 @@ gs_texture_t *mac_iosurface_copy_take(struct mac_iosurface_copy *copy, IOSurface
             else
                 copy_metal(copy, bridge, width, height, gs_texture_get_color_format(bridge));
         }
+        gs_texture_destroy(bridge);
     }
     if (async_release) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_USEC),
