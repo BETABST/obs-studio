@@ -540,10 +540,9 @@ void SimpleOutput::UpdateRecordingSettings_amd_cqp(int cqp)
 
 void SimpleOutput::UpdateRecordingSettings()
 {
-	bool extreme_hq = (videoQuality == "UltraHQ");
-	bool ultra_hq = (videoQuality == "HQ") || extreme_hq;
-	int crf = CalcCRF(extreme_hq ? 12 : (ultra_hq ? 16 : 21));
-	int apple_quality = extreme_hq ? 100 : (ultra_hq ? 95 : 82);
+	bool ultra_hq = (videoQuality == "HQ") || (videoQuality == "UltraHQ");
+	int crf = CalcCRF(ultra_hq ? 16 : 21);
+	int apple_quality = ultra_hq ? 100 : 85;
 
 	if (astrcmp_n(videoEncoder.c_str(), "x264", 4) == 0) {
 		UpdateRecordingSettings_x264_crf(crf);

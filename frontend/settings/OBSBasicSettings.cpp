@@ -1768,6 +1768,9 @@ void OBSBasicSettings::LoadSimpleOutputSettings()
 	const char *amdAV1Preset = config_get_string(main->Config(), "SimpleOutput", "AMDAV1Preset");
 	const char *custom = config_get_string(main->Config(), "SimpleOutput", "x264Settings");
 	const char *recQual = config_get_string(main->Config(), "SimpleOutput", "RecQuality");
+	if (recQual && strcmp(recQual, "UltraHQ") == 0) {
+		recQual = "HQ";
+	}
 	const char *recEnc = config_get_string(main->Config(), "SimpleOutput", "RecEncoder");
 	const char *recAudioEnc = config_get_string(main->Config(), "SimpleOutput", "RecAudioEncoder");
 	const char *muxCustom = config_get_string(main->Config(), "SimpleOutput", "MuxerCustom");
@@ -4919,7 +4922,6 @@ void OBSBasicSettings::FillSimpleRecordingValues()
 	ADD_QUALITY("Stream");
 	ADD_QUALITY("Small");
 	ADD_QUALITY("HQ");
-	ADD_QUALITY("UltraHQ");
 	ADD_QUALITY("Lossless");
 
 	ui->simpleOutRecEncoder->addItem(ENCODER_STR("Software"), QString(SIMPLE_ENCODER_X264));
