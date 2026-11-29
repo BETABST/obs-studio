@@ -154,7 +154,7 @@ API_AVAILABLE(macos(12.5))
 static void configure_frame_pacing(struct screen_capture *sc, CGDirectDisplayID target)
 {
     bool legacy = sc->frame_pacing == ScreenCaptureLegacyZeroCopy;
-    sc->stream_properties.queueDepth = legacy ? 8 : 3;
+    sc->stream_properties.queueDepth = legacy ? 8 : 6;
     struct obs_video_info video = {0};
     bool has_video = obs_get_video_info(&video) && video.fps_num && video.fps_den && video.fps_num <= INT32_MAX;
     CMTime interval = has_video ? CMTimeMake(video.fps_den, (int32_t) video.fps_num) : CMTimeMake(1, 60);
@@ -537,7 +537,9 @@ API_AVAILABLE(macos(12.5)) static void *sck_video_capture_create(obs_data_t *set
         sc->capture_audio = obs_data_get_bool(settings, "capture_audio");
     sc->window_audio_app_only = obs_data_get_bool(settings, "window_audio_app_only");
     obs_source_set_audio_active(source, sc->capture_audio);
-    sc->capture_queue = dispatch_queue_create("org.obsproject.sck.video", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t queue_attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    sc->capture_queue = dispatch_queue_create("org.obsproject.sck.video", queue_attr);
     pthread_mutex_init(&sc->mutex, NULL);
 
     os_sem_init(&sc->shareable_content_available, 1);

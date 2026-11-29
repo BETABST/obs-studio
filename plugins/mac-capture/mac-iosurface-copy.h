@@ -5,6 +5,7 @@
 
 struct mac_iosurface_copy {
     gs_texture_t *texture;
+    gs_texture_t *bridge_texture;
     gs_texrender_t *gl_target;
     enum gs_color_format gl_format;
     IOSurfaceRef in_flight_surface;

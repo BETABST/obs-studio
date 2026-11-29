@@ -3,6 +3,9 @@
 #define GL_SILENCE_DEPRECATION
 #import <OpenGL/gl3.h>
 #import <CoreVideo/CVPixelBuffer.h>
+#import <dispatch/dispatch.h>
+
+extern bool gs_texture_rebind_iosurface(gs_texture_t *texture, void *iosurf);
 
 void mac_iosurface_release(IOSurfaceRef surface)
 {
@@ -30,6 +33,7 @@ static void release_in_flight_gl_surface(struct mac_iosurface_copy *copy, bool w
 void mac_iosurface_copy_destroy(struct mac_iosurface_copy *copy)
 {
     release_in_flight_gl_surface(copy, true);
+    gs_texture_destroy(copy->bridge_texture);
     if (copy->gl_target)
         gs_texrender_destroy(copy->gl_target);
     else
@@ -70,11 +74,11 @@ static bool copy_rectangle(struct mac_iosurface_copy *copy, gs_texture_t *source
     gs_enable_framebuffer_srgb(srgb);
     gs_texrender_end(copy->gl_target);
 
-    // Release the IOSurface back to WindowServer / captured application immediately (~0.15ms)
-    // so OBS never holds the target app's swapchain buffer across frame boundaries.
-    glFinish();
+    // Flush the GPU command buffer asynchronously without calling glFinish() (which stalls the CPU
+    // and inserts a hard barrier into the Apple GPU pipeline), then release the IOSurface after 800us.
+    glFlush();
     copy->texture = gs_texrender_get_texture(copy->gl_target);
-    return false;
+    return true;
 }
 
 static void copy_metal(struct mac_iosurface_copy *copy, gs_texture_t *source, uint32_t width, uint32_t height,
@@ -125,22 +129,32 @@ gs_texture_t *mac_iosurface_copy_take(struct mac_iosurface_copy *copy, IOSurface
     if (!surface)
         return copy->texture;
 
-    bool deferred_release = false;
-    gs_texture_t *bridge = gs_texture_create_from_iosurface(surface);
+    bool async_release = false;
+    if (copy->bridge_texture && !gs_texture_rebind_iosurface(copy->bridge_texture, surface)) {
+        gs_texture_destroy(copy->bridge_texture);
+        copy->bridge_texture = NULL;
+    }
+    if (!copy->bridge_texture)
+        copy->bridge_texture = gs_texture_create_from_iosurface(surface);
+
+    gs_texture_t *bridge = copy->bridge_texture;
     if (bridge) {
         uint32_t width = gs_texture_get_width(bridge);
         uint32_t height = gs_texture_get_height(bridge);
         if (width && height) {
             if (gs_texture_is_rect(bridge))
-                deferred_release = copy_rectangle(copy, bridge, width, height, rectangle_copy_format(surface));
+                async_release = copy_rectangle(copy, bridge, width, height, rectangle_copy_format(surface));
             else
                 copy_metal(copy, bridge, width, height, gs_texture_get_color_format(bridge));
         }
-        gs_texture_destroy(bridge);
     }
-    if (deferred_release)
-        copy->in_flight_surface = surface;
-    else
+    if (async_release) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_USEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                           mac_iosurface_release(surface);
+                       });
+    } else {
         mac_iosurface_release(surface);
+    }
     return copy->texture;
 }

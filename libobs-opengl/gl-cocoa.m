@@ -360,8 +360,19 @@ void device_load_swapchain(gs_device_t *device, gs_swapchain_t *swap)
     }
 }
 
-bool device_is_present_ready(gs_device_t *device __unused)
+bool device_is_present_ready(gs_device_t *device)
 {
+    if (!device || !device->cur_swap || !device->cur_swap->wi)
+        return false;
+    // When OBS is in the background (user is playing a 120Hz game in the foreground) or occluded,
+    // skip the 60Hz OpenGL preview drawable flush so WindowServer dedicates 100% of its 120Hz
+    // composition budget to the active game. Recording and streaming continue at full frame rate.
+    if (!NSApp.active)
+        return false;
+    NSView *view = device->cur_swap->wi->view;
+    NSWindow *window = view ? view.window : nil;
+    if (window && !(window.occlusionState & NSWindowOcclusionStateVisible))
+        return false;
     return true;
 }
 
