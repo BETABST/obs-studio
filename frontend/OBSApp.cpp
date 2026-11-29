@@ -378,6 +378,9 @@ void OBSApp::InitUserConfigDefaults()
 	config_set_default_bool(userConfig, "General", "ConfirmOnExit", true);
 
 	config_set_default_string(userConfig, "General", "HotkeyFocusType", "NeverDisableHotkeys");
+#ifdef __APPLE__
+	config_set_default_bool(userConfig, "General", "MacDirectFunctionKeys", true);
+#endif
 
 	config_set_default_bool(userConfig, "BasicWindow", "PreviewEnabled", true);
 	config_set_default_bool(userConfig, "BasicWindow", "PreviewProgramMode", false);
@@ -1305,6 +1308,7 @@ bool OBSApp::OBSInit()
 
 #ifdef __APPLE__
 	setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+	obs_hotkeys_mac_set_direct_fn_keys(config_get_bool(userConfig, "General", "MacDirectFunctionKeys"));
 #endif
 
 	if (!StartupOBS(locale.c_str(), GetProfilerNameStore())) {

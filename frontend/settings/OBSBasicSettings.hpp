@@ -117,6 +117,9 @@ private:
 	uint32_t outputCX = 0;
 	uint32_t outputCY = 0;
 
+#ifdef __APPLE__
+	QPointer<QCheckBox> macDirectFunctionKeys;
+#endif
 	QPointer<QCheckBox> simpleVodTrack;
 
 	QPointer<QCheckBox> vodTrackCheckbox;

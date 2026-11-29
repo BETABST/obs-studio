@@ -508,6 +508,8 @@ void SimpleOutput::UpdateRecordingSettings_apple(int quality)
 	obs_data_set_string(settings, "rate_control", "CRF");
 	obs_data_set_string(settings, "profile", "high");
 	obs_data_set_int(settings, "quality", quality);
+	obs_data_set_bool(settings, "bframes", true);
+	obs_data_set_int(settings, "spatial_aq_mode", 3);
 
 	obs_encoder_update(videoRecording, settings);
 }
@@ -519,6 +521,8 @@ void SimpleOutput::UpdateRecordingSettings_apple_hevc(int quality)
 	obs_data_set_string(settings, "rate_control", "CRF");
 	obs_data_set_string(settings, "profile", "main");
 	obs_data_set_int(settings, "quality", quality);
+	obs_data_set_bool(settings, "bframes", true);
+	obs_data_set_int(settings, "spatial_aq_mode", 3);
 
 	obs_encoder_update(videoRecording, settings);
 }
@@ -536,8 +540,10 @@ void SimpleOutput::UpdateRecordingSettings_amd_cqp(int cqp)
 
 void SimpleOutput::UpdateRecordingSettings()
 {
-	bool ultra_hq = (videoQuality == "HQ");
-	int crf = CalcCRF(ultra_hq ? 16 : 23);
+	bool extreme_hq = (videoQuality == "UltraHQ");
+	bool ultra_hq = (videoQuality == "HQ") || extreme_hq;
+	int crf = CalcCRF(extreme_hq ? 12 : (ultra_hq ? 16 : 21));
+	int apple_quality = extreme_hq ? 100 : (ultra_hq ? 95 : 82);
 
 	if (astrcmp_n(videoEncoder.c_str(), "x264", 4) == 0) {
 		UpdateRecordingSettings_x264_crf(crf);
@@ -570,11 +576,10 @@ void SimpleOutput::UpdateRecordingSettings()
 		UpdateRecordingSettings_nvenc_hevc_av1(crf);
 
 	} else if (videoEncoder == SIMPLE_ENCODER_APPLE_H264) {
-		/* These are magic numbers. 0 - 100, more is better. */
-		UpdateRecordingSettings_apple(ultra_hq ? 70 : 50);
+		UpdateRecordingSettings_apple(apple_quality);
 #ifdef ENABLE_HEVC
 	} else if (videoEncoder == SIMPLE_ENCODER_APPLE_HEVC) {
-		UpdateRecordingSettings_apple_hevc(ultra_hq ? 70 : 50);
+		UpdateRecordingSettings_apple_hevc(apple_quality);
 #endif
 	}
 	UpdateRecordingAudioSettings();

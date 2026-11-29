@@ -54,7 +54,7 @@ struct vt_encoder {
 	uint32_t keyint;
 	uint32_t fps_num;
 	uint32_t fps_den;
-	const char *rate_control;
+	char rate_control[8];
 	uint32_t bitrate;
 	float quality;
 	bool limit_bitrate;
@@ -325,11 +325,11 @@ static OSStatus session_set_bitrate(VTCompressionSessionRef session, const char 
 	}
 
 	if (limit_bitrate && can_limit_bitrate) {
-		double cpb_size = max_bitrate * 125 * max_bitrate_window;
+		int64_t cpb_size = (int64_t)(max_bitrate * 125.0 * max_bitrate_window);
 
-		CFNumberRef cf_cpb_size = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &cpb_size);
+		CFNumberRef cf_cpb_size = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &cpb_size);
 		CFNumberRef cf_cpb_window_size =
-			CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &max_bitrate_window);
+			CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &max_bitrate_window);
 
 		CFTypeRef values[2] = {cf_cpb_size, cf_cpb_window_size};
 
@@ -345,9 +345,21 @@ static OSStatus session_set_bitrate(VTCompressionSessionRef session, const char 
 			log_osstatus(LOG_WARNING, NULL, "setting DataRateLimits on session", code);
 			return noErr;
 		}
+		return code;
 	}
 
 	return noErr;
+}
+
+static void session_set_spatial_aq(VTCompressionSessionRef session, struct vt_encoder *enc)
+{
+	if (__builtin_available(macOS 15.0, *)) {
+		int level = enc->spatial_aq ? kVTQPModulationLevel_Default : kVTQPModulationLevel_Disable;
+		OSStatus code = session_set_prop_int(session, kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, level);
+		if (code != noErr)
+			log_osstatus(LOG_WARNING, enc, "setting kVTCompressionPropertyKey_SpatialAdaptiveQPLevel failed",
+				     code);
+	}
 }
 
 static OSStatus session_set_colorspace(VTCompressionSessionRef session, enum video_colorspace cs)
@@ -577,19 +589,11 @@ static OSStatus create_encoder(struct vt_encoder *enc)
 			return code;
 		}
 
-		if (__builtin_available(macOS 15.0, *)) {
-			int spatial_aq = enc->spatial_aq ? kVTQPModulationLevel_Default : kVTQPModulationLevel_Disable;
-			CFNumberRef spatialAQ = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &spatial_aq);
+		session_set_spatial_aq(s, enc);
 
-			code = VTSessionSetProperty(s, kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, spatialAQ);
-
-			if (code != noErr) {
-				log_osstatus(LOG_WARNING, enc,
-					     "setting kVTCompressionPropertyKey_SpatialAdaptiveQPLevel failed", code);
-			}
-
-			CFRelease(spatialAQ);
-		}
+		code = session_set_prop(s, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse);
+		if (code != noErr)
+			log_osstatus(LOG_WARNING, enc, "setting PrioritizeEncodingSpeedOverQuality failed", code);
 	}
 
 	// This can fail depending on hardware configuration
@@ -739,7 +743,7 @@ static bool update_params(struct vt_encoder *enc, obs_data_t *settings)
 	enc->fps_num = voi->fps_num;
 	enc->fps_den = voi->fps_den;
 	enc->keyint = (uint32_t)obs_data_get_int(settings, "keyint_sec");
-	enc->rate_control = obs_data_get_string(settings, "rate_control");
+	strlcpy(enc->rate_control, obs_data_get_string(settings, "rate_control"), sizeof(enc->rate_control));
 	enc->bitrate = (uint32_t)obs_data_get_int(settings, "bitrate");
 	enc->quality = ((float)obs_data_get_int(settings, "quality")) / 100;
 	enc->profile = obs_data_get_string(settings, "profile");
@@ -763,19 +767,42 @@ static bool vt_update(void *data, obs_data_t *settings)
 {
 	struct vt_encoder *enc = data;
 
-	uint32_t old_bitrate = enc->bitrate;
-	bool old_limit_bitrate = enc->limit_bitrate;
+	struct vt_encoder updated = *enc;
+	if (!update_params(&updated, settings))
+		return false;
 
-	update_params(enc, settings);
-
-	if (old_bitrate == enc->bitrate && old_limit_bitrate == enc->limit_bitrate)
+	enc->profile = updated.profile;
+	if (enc->bitrate == updated.bitrate && enc->limit_bitrate == updated.limit_bitrate &&
+	    enc->quality == updated.quality && strcmp(enc->rate_control, updated.rate_control) == 0 &&
+	    enc->rc_max_bitrate == updated.rc_max_bitrate &&
+	    enc->rc_max_bitrate_window == updated.rc_max_bitrate_window && enc->spatial_aq == updated.spatial_aq)
 		return true;
 
-	OSStatus code = session_set_bitrate(enc->session, enc->rate_control, enc->bitrate, enc->quality,
-					    enc->limit_bitrate, enc->rc_max_bitrate, enc->rc_max_bitrate_window);
-	if (code != noErr)
-		VT_BLOG(LOG_WARNING, "Failed to set bitrate to session");
+	OSStatus code = session_set_bitrate(enc->session, updated.rate_control, updated.bitrate, updated.quality,
+					    updated.limit_bitrate, updated.rc_max_bitrate, updated.rc_max_bitrate_window);
+	if (code != noErr) {
+		log_osstatus(LOG_WARNING, enc, "updating session rate control", code);
+		return false;
+	}
 
+	if (enc->limit_bitrate && !updated.limit_bitrate) {
+		code = session_set_prop(enc->session, kVTCompressionPropertyKey_DataRateLimits, NULL);
+		if (code != noErr && code != kVTPropertyNotSupportedErr) {
+			log_osstatus(LOG_WARNING, enc, "clearing session data rate limits", code);
+			return false;
+		}
+	}
+
+	memcpy(enc->rate_control, updated.rate_control, sizeof(enc->rate_control));
+	enc->bitrate = updated.bitrate;
+	enc->quality = updated.quality;
+	enc->limit_bitrate = updated.limit_bitrate;
+	enc->rc_max_bitrate = updated.rc_max_bitrate;
+	enc->rc_max_bitrate_window = updated.rc_max_bitrate_window;
+	if (enc->spatial_aq != updated.spatial_aq) {
+		enc->spatial_aq = updated.spatial_aq;
+		session_set_spatial_aq(enc->session, enc);
+	}
 	dump_encoder_info(enc);
 	return true;
 }
@@ -1377,7 +1404,7 @@ static void vt_defaults(obs_data_t *settings, void *data)
 		}
 	}
 	obs_data_set_default_int(settings, "bitrate", 6000);
-	obs_data_set_default_int(settings, "quality", 60);
+	obs_data_set_default_int(settings, "quality", 85);
 	obs_data_set_default_bool(settings, "limit_bitrate", false);
 	obs_data_set_default_int(settings, "max_bitrate", 6000);
 	obs_data_set_default_double(settings, "max_bitrate_window", 1.5f);

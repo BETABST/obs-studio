@@ -354,6 +354,13 @@ struct obs_cmdline_args {
  * @return A string containing the full path to the file.
  *          Use bfree after use.
  */
+#ifdef __APPLE__
+/** Enables direct Mac function keys and the media-key fallback for this process. */
+EXPORT void obs_hotkeys_mac_set_direct_fn_keys(bool enable);
+/** Reports whether direct function key handling is enabled after the environment override. */
+EXPORT bool obs_hotkeys_mac_get_direct_fn_keys(void);
+#endif
+
 EXPORT char *obs_find_data_file(const char *file);
 
 // TODO: Remove after deprecation grace period

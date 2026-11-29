@@ -575,6 +575,12 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->enableNewSocketLoop,  CHECK_CHANGED,  ADV_CHANGED);
 	HookWidget(ui->enableLowLatencyMode, CHECK_CHANGED,  ADV_CHANGED);
 	HookWidget(ui->hotkeyFocusType,      COMBO_CHANGED,  ADV_CHANGED);
+
+#ifdef __APPLE__
+	macDirectFunctionKeys = new QCheckBox(QTStr("Basic.Settings.Advanced.Hotkeys.MacDirectFunctionKeys"));
+	ui->formLayout_33->addRow(macDirectFunctionKeys);
+	HookWidget(macDirectFunctionKeys.data(), CHECK_CHANGED, ADV_CHANGED);
+#endif
 	HookWidget(ui->autoRemux,            CHECK_CHANGED,  ADV_CHANGED);
 	HookWidget(ui->dynBitrate,           CHECK_CHANGED,  ADV_CHANGED);
 	/* clang-format on */
@@ -2695,6 +2701,9 @@ void OBSBasicSettings::LoadAdvancedSettings()
 #endif
 
 	SetComboByValue(ui->hotkeyFocusType, hotkeyFocusType);
+#ifdef __APPLE__
+	macDirectFunctionKeys->setChecked(config_get_bool(App()->GetUserConfig(), "General", "MacDirectFunctionKeys"));
+#endif
 
 	loading = false;
 }
@@ -3296,6 +3305,11 @@ void OBSBasicSettings::SaveAdvancedSettings()
 	}
 
 #ifdef __APPLE__
+	if (WidgetChanged(macDirectFunctionKeys)) {
+		bool enable = macDirectFunctionKeys->isChecked();
+		config_set_bool(App()->GetUserConfig(), "General", "MacDirectFunctionKeys", enable);
+		obs_hotkeys_mac_set_direct_fn_keys(enable);
+	}
 	if (WidgetChanged(ui->disableOSXVSync)) {
 		bool disable = ui->disableOSXVSync->isChecked();
 		config_set_bool(App()->GetAppConfig(), "Video", "DisableOSXVSync", disable);
@@ -4905,6 +4919,7 @@ void OBSBasicSettings::FillSimpleRecordingValues()
 	ADD_QUALITY("Stream");
 	ADD_QUALITY("Small");
 	ADD_QUALITY("HQ");
+	ADD_QUALITY("UltraHQ");
 	ADD_QUALITY("Lossless");
 
 	ui->simpleOutRecEncoder->addItem(ENCODER_STR("Software"), QString(SIMPLE_ENCODER_X264));

@@ -24,6 +24,10 @@
 #include <sys/sysctl.h>
 
 #include <Carbon/Carbon.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/hidsystem/IOHIDParameter.h>
+#include <IOKit/hidsystem/ev_keymap.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDManager.h>
 
@@ -428,6 +432,300 @@ static char string_shift[OBS_COCOA_MODIFIER_SIZE];
 static char string_command[OBS_COCOA_MODIFIER_SIZE];
 static dispatch_once_t onceToken;
 
+static pthread_mutex_t direct_fn_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool direct_fn_requested = true;
+static volatile bool direct_fn_enabled;
+static volatile bool media_key_down[OBS_KEY_LAST_VALUE];
+static volatile bool carbon_key_down[OBS_KEY_LAST_VALUE];
+static volatile uint64_t carbon_key_hold_until_ns[OBS_KEY_LAST_VALUE];
+static io_connect_t direct_fn_connection;
+static int original_fn_mode;
+
+#define MAX_CARBON_HOTKEYS 128
+struct carbon_binding_spec {
+    obs_key_t key;
+    uint32_t modifiers;
+};
+static EventHandlerRef carbon_event_handler_ref = NULL;
+static EventHotKeyRef carbon_hotkey_refs[MAX_CARBON_HOTKEYS];
+static size_t carbon_hotkey_count = 0;
+static uint64_t last_carbon_bindings_hash = 0;
+static volatile bool carbon_sync_pending = false;
+
+static void apply_carbon_modifiers(uint32_t obs_mods, bool pressed, uint64_t hold_until)
+{
+    if (obs_mods & INTERACT_SHIFT_KEY) {
+        os_atomic_set_bool(&carbon_key_down[OBS_KEY_SHIFT], pressed);
+        if (pressed)
+            carbon_key_hold_until_ns[OBS_KEY_SHIFT] = hold_until;
+    }
+    if (obs_mods & INTERACT_CONTROL_KEY) {
+        os_atomic_set_bool(&carbon_key_down[OBS_KEY_CONTROL], pressed);
+        if (pressed)
+            carbon_key_hold_until_ns[OBS_KEY_CONTROL] = hold_until;
+    }
+    if (obs_mods & INTERACT_ALT_KEY) {
+        os_atomic_set_bool(&carbon_key_down[OBS_KEY_ALT], pressed);
+        if (pressed)
+            carbon_key_hold_until_ns[OBS_KEY_ALT] = hold_until;
+    }
+    if (obs_mods & INTERACT_COMMAND_KEY) {
+        os_atomic_set_bool(&carbon_key_down[OBS_KEY_META], pressed);
+        if (pressed)
+            carbon_key_hold_until_ns[OBS_KEY_META] = hold_until;
+    }
+}
+
+static OSStatus CarbonHotKeyEventHandler(EventHandlerCallRef nextHandler __unused, EventRef event,
+                                         void *userData __unused)
+{
+    EventHotKeyID hotKeyID;
+    OSStatus status = GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(hotKeyID), NULL,
+                                        &hotKeyID);
+    if (status != noErr || hotKeyID.signature != 'OBSH')
+        return eventNotHandledErr;
+
+    obs_key_t key = (obs_key_t)((hotKeyID.id >> 8) & 0xFFFF);
+    uint32_t obs_mods = (uint32_t)(hotKeyID.id & 0xFF);
+    if (key <= OBS_KEY_NONE || key >= OBS_KEY_LAST_VALUE)
+        return eventNotHandledErr;
+
+    UInt32 eventKind = GetEventKind(event);
+    uint64_t now = os_gettime_ns();
+    uint64_t hold_until = now + 65000000ULL; // 65ms minimum hold window for 25ms polling thread
+
+    if (eventKind == kEventHotKeyPressed) {
+        carbon_key_hold_until_ns[key] = hold_until;
+        os_atomic_set_bool(&carbon_key_down[key], true);
+        apply_carbon_modifiers(obs_mods, true, hold_until);
+    } else if (eventKind == kEventHotKeyReleased) {
+        os_atomic_set_bool(&carbon_key_down[key], false);
+        apply_carbon_modifiers(obs_mods, false, 0);
+    }
+    return noErr;
+}
+
+static UInt32 obs_modifiers_to_carbon(uint32_t obs_mods)
+{
+    UInt32 carbon_mods = 0;
+    if (obs_mods & INTERACT_SHIFT_KEY)
+        carbon_mods |= shiftKey;
+    if (obs_mods & INTERACT_CONTROL_KEY)
+        carbon_mods |= controlKey;
+    if (obs_mods & INTERACT_ALT_KEY)
+        carbon_mods |= optionKey;
+    if (obs_mods & INTERACT_COMMAND_KEY)
+        carbon_mods |= cmdKey;
+    return carbon_mods;
+}
+
+static void unregister_all_carbon_hotkeys_on_main(void)
+{
+    for (size_t i = 0; i < carbon_hotkey_count; ++i) {
+        if (carbon_hotkey_refs[i]) {
+            UnregisterEventHotKey(carbon_hotkey_refs[i]);
+            carbon_hotkey_refs[i] = NULL;
+        }
+    }
+    carbon_hotkey_count = 0;
+}
+
+static void sync_carbon_hotkeys_if_needed(void)
+{
+    if (!obs || os_atomic_load_bool(&carbon_sync_pending))
+        return;
+
+    uint64_t hash = 14695981039346656037ULL;
+    struct carbon_binding_spec specs[MAX_CARBON_HOTKEYS];
+    size_t count = 0;
+
+    for (size_t i = 0; i < obs->hotkeys.bindings.num; ++i) {
+        obs_hotkey_binding_t *b = &obs->hotkeys.bindings.array[i];
+        if (b->key.key <= OBS_KEY_NONE || b->key.key >= OBS_KEY_LAST_VALUE)
+            continue;
+        int vk = obs_key_to_virtual_key(b->key.key);
+        if (vk == INVALID_KEY)
+            continue;
+
+        uint32_t mods = b->key.modifiers &
+                        (INTERACT_SHIFT_KEY | INTERACT_CONTROL_KEY | INTERACT_ALT_KEY | INTERACT_COMMAND_KEY);
+        bool exists = false;
+        for (size_t j = 0; j < count; ++j) {
+            if (specs[j].key == b->key.key && specs[j].modifiers == mods) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && count < MAX_CARBON_HOTKEYS) {
+            specs[count].key = b->key.key;
+            specs[count].modifiers = mods;
+            count++;
+            uint64_t token = ((uint64_t)b->key.key << 16) | mods;
+            hash ^= token;
+            hash *= 1099511628211ULL;
+        }
+    }
+
+    if (hash == last_carbon_bindings_hash)
+        return;
+
+    last_carbon_bindings_hash = hash;
+    os_atomic_set_bool(&carbon_sync_pending, true);
+
+    struct carbon_binding_spec *heap_specs = NULL;
+    if (count > 0) {
+        heap_specs = bmemdup(specs, sizeof(struct carbon_binding_spec) * count);
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!carbon_event_handler_ref) {
+            EventTypeSpec eventTypes[2] = {
+                {kEventClassKeyboard, kEventHotKeyPressed},
+                {kEventClassKeyboard, kEventHotKeyReleased},
+            };
+            InstallApplicationEventHandler(&CarbonHotKeyEventHandler, 2, eventTypes, NULL, &carbon_event_handler_ref);
+        }
+
+        unregister_all_carbon_hotkeys_on_main();
+
+        for (size_t i = 0; i < count; ++i) {
+            int vk = obs_key_to_virtual_key(heap_specs[i].key);
+            if (vk == INVALID_KEY)
+                continue;
+            EventHotKeyID hkid = {'OBSH', (UInt32)(((uint32_t)heap_specs[i].key << 8) | (heap_specs[i].modifiers & 0xFF))};
+            EventHotKeyRef ref = NULL;
+            OSStatus st = RegisterEventHotKey((UInt32)vk, obs_modifiers_to_carbon(heap_specs[i].modifiers), hkid,
+                                              GetApplicationEventTarget(), 0, &ref);
+            if (st == noErr && ref) {
+                carbon_hotkey_refs[carbon_hotkey_count++] = ref;
+            }
+        }
+
+        if (heap_specs)
+            bfree(heap_specs);
+        os_atomic_set_bool(&carbon_sync_pending, false);
+    });
+}
+
+static kern_return_t set_fn_mode(io_connect_t connection, int mode)
+{
+    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &mode);
+    kern_return_t result = IOHIDSetCFTypeParameter(connection, CFSTR(kIOHIDFKeyModeKey), value);
+    CFRelease(value);
+    return result;
+}
+
+static void restore_fn_mode(void)
+{
+    if (!direct_fn_connection)
+        return;
+
+    kern_return_t result = set_fn_mode(direct_fn_connection, original_fn_mode);
+    if (result != KERN_SUCCESS) {
+        blog(LOG_WARNING, "[hotkeys-cocoa]: Could not restore HIDFKeyMode (%#x)", result);
+        return;
+    }
+
+    blog(LOG_INFO, "[hotkeys-cocoa]: Restored original HIDFKeyMode=%d", original_fn_mode);
+    IOServiceClose(direct_fn_connection);
+    direct_fn_connection = IO_OBJECT_NULL;
+}
+
+static void restore_fn_mode_on_exit(void)
+{
+    pthread_mutex_lock(&direct_fn_mutex);
+    restore_fn_mode();
+    pthread_mutex_unlock(&direct_fn_mutex);
+}
+
+static void update_direct_fn_mode(void)
+{
+    const char *override = getenv("OBS_MAC_DIRECT_FN_KEYS");
+    bool enable = direct_fn_requested && (!override || strcmp(override, "0") != 0);
+    if (os_atomic_set_bool(&direct_fn_enabled, enable) != enable) {
+        for (size_t i = 0; i < OBS_KEY_LAST_VALUE; ++i)
+            os_atomic_set_bool(&media_key_down[i], false);
+    }
+
+    if (!enable) {
+        restore_fn_mode();
+        return;
+    }
+
+    if (direct_fn_connection)
+        return;
+
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
+    if (!service)
+        return;
+
+    io_connect_t connection;
+    kern_return_t result = IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &connection);
+    IOObjectRelease(service);
+    if (result != KERN_SUCCESS) {
+        blog(LOG_WARNING, "[hotkeys-cocoa]: Could not open IOHIDSystem for function keys (%#x)", result);
+        return;
+    }
+
+    CFTypeRef value = NULL;
+    result = IOHIDCopyCFTypeParameter(connection, CFSTR(kIOHIDFKeyModeKey), &value);
+    bool read_mode = result == KERN_SUCCESS && value && CFGetTypeID(value) == CFNumberGetTypeID() &&
+                     CFNumberGetValue(value, kCFNumberIntType, &original_fn_mode);
+    if (value)
+        CFRelease(value);
+
+    if (!read_mode) {
+        blog(LOG_WARNING, "[hotkeys-cocoa]: Could not read original HIDFKeyMode (%#x)", result);
+    } else if (original_fn_mode != 1) {
+        // Register cleanup before changing the system-wide mode.
+        static bool exit_handler_registered;
+        if (!exit_handler_registered)
+            exit_handler_registered = atexit(restore_fn_mode_on_exit) == 0;
+        if (exit_handler_registered) {
+            result = set_fn_mode(connection, 1);
+            if (result == KERN_SUCCESS) {
+                direct_fn_connection = connection;
+                blog(LOG_INFO, "[hotkeys-cocoa]: Direct F1-F12 mode enabled (saved original HIDFKeyMode=%d -> 1)",
+                     original_fn_mode);
+                return;
+            }
+            blog(LOG_WARNING, "[hotkeys-cocoa]: Could not set HIDFKeyMode (%#x)", result);
+        }
+    }
+
+    IOServiceClose(connection);
+}
+
+void obs_hotkeys_mac_set_direct_fn_keys(bool enable)
+{
+    pthread_mutex_lock(&direct_fn_mutex);
+    direct_fn_requested = enable;
+    update_direct_fn_mode();
+    pthread_mutex_unlock(&direct_fn_mutex);
+}
+
+bool obs_hotkeys_mac_get_direct_fn_keys(void)
+{
+    return os_atomic_load_bool(&direct_fn_enabled);
+}
+
+static obs_key_t function_key_for_media_key(unsigned int keycode)
+{
+    switch (keycode) {
+        case NX_KEYTYPE_BRIGHTNESS_DOWN: return OBS_KEY_F1;
+        case NX_KEYTYPE_BRIGHTNESS_UP: return OBS_KEY_F2;
+        case NX_KEYTYPE_PREVIOUS:
+        case NX_KEYTYPE_REWIND: return OBS_KEY_F7;
+        case NX_KEYTYPE_PLAY: return OBS_KEY_F8;
+        case NX_KEYTYPE_NEXT:
+        case NX_KEYTYPE_FAST: return OBS_KEY_F9;
+        case NX_KEYTYPE_MUTE: return OBS_KEY_F10;
+        case NX_KEYTYPE_SOUND_DOWN: return OBS_KEY_F11;
+        case NX_KEYTYPE_SOUND_UP: return OBS_KEY_F12;
+        default: return OBS_KEY_NONE;
+    }
+}
+
 static void hotkeys_retain(obs_hotkeys_platform_t *platform)
 {
     os_atomic_inc_long(&platform->refs);
@@ -528,6 +826,22 @@ static CGEventRef KeyboardEventProc(CGEventTapProxy proxy __unused, CGEventType 
             platform->is_key_down[obs_key_from_virtual_key(keycode)] = false;
             break;
         }
+        case NSEventTypeSystemDefined: {
+            if (!obs_hotkeys_mac_get_direct_fn_keys())
+                break;
+            @autoreleasepool {
+                NSEvent *media_event = [NSEvent eventWithCGEvent:event];
+                if (media_event.type != NSEventTypeSystemDefined || media_event.subtype != 8)
+                    break;
+
+                uint32_t data = (uint32_t)media_event.data1;
+                obs_key_t key = function_key_for_media_key(data >> 16);
+                unsigned int state = (data >> 8) & 0xff;
+                if (key != OBS_KEY_NONE && (state == 0x0a || state == 0x0b))
+                    os_atomic_set_bool(&media_key_down[key], state == 0x0a);
+            }
+            break;
+        }
         case kCGEventFlagsChanged: {
             break;
         }
@@ -587,7 +901,8 @@ bool obs_hotkeys_platform_init(struct obs_core_hotkeys *hotkeys)
     if (has_event_access) {
         platform->eventTap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly,
                                               CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
-                                                  CGEventMaskBit(kCGEventFlagsChanged),
+                                                  CGEventMaskBit(kCGEventFlagsChanged) |
+                                                  CGEventMaskBit(NSEventTypeSystemDefined),
                                               KeyboardEventProc, platform);
         if (!platform->eventTap) {
             blog(LOG_WARNING, "[hotkeys-cocoa]: Couldn't create hotkey event tap.");
@@ -601,7 +916,7 @@ bool obs_hotkeys_platform_init(struct obs_core_hotkeys *hotkeys)
 
         CGEventTapEnable(platform->eventTap, true);
     } else {
-        blog(LOG_WARNING, "[hotkeys-cocoa]: No event permissions, could not add global hotkeys.");
+        blog(LOG_INFO, "[hotkeys-cocoa]: No Input Monitoring permission; using Carbon EventHotKey fallback for global hotkeys.");
     }
 
     platform->tis = TISCopyCurrentKeyboardLayoutInputSource();
@@ -642,6 +957,10 @@ bool obs_hotkeys_platform_init(struct obs_core_hotkeys *hotkeys)
         hotkeys_release(currentPlatform);
     }
 
+    pthread_mutex_lock(&direct_fn_mutex);
+    update_direct_fn_mode();
+    pthread_mutex_unlock(&direct_fn_mutex);
+
     bool hasPlatformContext = hotkeys->platform_context != NULL;
 
     return hasPlatformContext;
@@ -651,6 +970,7 @@ void obs_hotkeys_platform_free(struct obs_core_hotkeys *hotkeys)
 {
     CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDistributedCenter(), hotkeys);
 
+    restore_fn_mode_on_exit();
     hotkeys_release(hotkeys->platform_context);
 }
 
@@ -696,7 +1016,15 @@ bool obs_hotkeys_platform_is_pressed(obs_hotkeys_platform_t *platform, obs_key_t
         return false;
     }
 
-    return platform->is_key_down[key];
+    if (!platform->eventTap) {
+        sync_carbon_hotkeys_if_needed();
+    }
+
+    bool carbon_pressed = os_atomic_load_bool(&carbon_key_down[key]) ||
+                          (carbon_key_hold_until_ns[key] != 0 && os_gettime_ns() < carbon_key_hold_until_ns[key]);
+
+    return platform->is_key_down[key] || carbon_pressed ||
+           (obs_hotkeys_mac_get_direct_fn_keys() && os_atomic_load_bool(&media_key_down[key]));
 }
 
 static void unichar_to_utf8(const UniChar *character, char *buffer)

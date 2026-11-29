@@ -718,9 +718,23 @@ static inline bool crop_enabled(const struct obs_sceneitem_crop *crop)
 	return crop->left || crop->right || crop->top || crop->bottom;
 }
 
+static inline bool item_rescaled(const struct obs_scene_item *item)
+{
+	return !close_float(item->output_scale.x, 1.0f, EPSILON) ||
+	       !close_float(item->output_scale.y, 1.0f, EPSILON);
+}
+
+static inline enum obs_scale_type effective_scale_filter(const struct obs_scene_item *item)
+{
+	if (item->scale_filter == OBS_SCALE_DISABLE && item_rescaled(item))
+		return OBS_SCALE_LANCZOS;
+
+	return item->scale_filter;
+}
+
 static inline bool scale_filter_enabled(const struct obs_scene_item *item)
 {
-	return item->scale_filter != OBS_SCALE_DISABLE;
+	return effective_scale_filter(item) != OBS_SCALE_DISABLE;
 }
 
 static inline bool default_blending_enabled(const struct obs_scene_item *item)
@@ -751,7 +765,7 @@ static void render_item_texture(struct obs_scene_item *item, enum gs_color_space
 	GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_ITEM_TEXTURE, "render_item_texture");
 
 	gs_effect_t *effect = obs->video.default_effect;
-	enum obs_scale_type type = item->scale_filter;
+	enum obs_scale_type type = effective_scale_filter(item);
 	uint32_t cx = gs_texture_get_width(tex);
 	uint32_t cy = gs_texture_get_height(tex);
 
@@ -761,9 +775,8 @@ static void render_item_texture(struct obs_scene_item *item, enum gs_color_space
 			gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
 			gs_effect_set_next_sampler(image, obs->video.point_sampler);
 
-		} else if (!close_float(item->output_scale.x, 1.0f, EPSILON) ||
-			   !close_float(item->output_scale.y, 1.0f, EPSILON)) {
-			if (item->output_scale.x < 0.5f || item->output_scale.y < 0.5f) {
+		} else if (item_rescaled(item)) {
+			if (type == OBS_SCALE_BILINEAR && (item->output_scale.x < 0.5f || item->output_scale.y < 0.5f)) {
 				effect = obs->video.bilinear_lowres_effect;
 			} else if (type == OBS_SCALE_BICUBIC) {
 				effect = obs->video.bicubic_effect;
