@@ -159,7 +159,15 @@ static void configure_frame_pacing(struct screen_capture *sc, CGDirectDisplayID 
     bool has_video = obs_get_video_info(&video) && video.fps_num && video.fps_den && video.fps_num <= INT32_MAX;
     CMTime interval = has_video ? CMTimeMake(video.fps_den, (int32_t) video.fps_num) : CMTimeMake(1, 60);
     if (sc->frame_pacing == ScreenCaptureHighRefresh && has_video) {
-        interval = screen_capture_harmonic_interval(video.fps_num, video.fps_den, screen_refresh_rate(target));
+        int32_t display_hz = screen_refresh_rate(target);
+        double obs_fps = (double) video.fps_num / (double) video.fps_den;
+        // Match OBS output FPS 1:1 when OBS FPS is an integer divisor of the display refresh rate
+        // so WindowServer does not composite redundant frames that OBS immediately drops.
+        if (display_hz > 0 && obs_fps > 0.0 && obs_fps <= (double) display_hz) {
+            interval = CMTimeMake(video.fps_den, (int32_t) video.fps_num);
+        } else {
+            interval = screen_capture_harmonic_interval(video.fps_num, video.fps_den, display_hz);
+        }
     } else if (legacy) {
         interval = CMTimeMultiplyByFloat64(interval, 0.9);
     }
@@ -358,7 +366,7 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
 
     CGColorRef background = CGColorGetConstantColor(kCGColorClear);
     [sc->stream_properties setShowsCursor:!sc->hide_cursor];
-    [sc->stream_properties setColorSpaceName:kCGColorSpaceSRGB];
+    [sc->stream_properties setColorSpaceName:kCGColorSpaceDisplayP3];
     [sc->stream_properties setBackgroundColor:background];
     configure_frame_pacing(sc, refresh_display);
 
@@ -686,7 +694,7 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_render(void *data, gs_e
     } else {
         gs_eparam_t *param = gs_effect_get_param_by_name(sc->effect, "image");
         gs_effect_set_texture(param, sc->tex);
-        while (gs_effect_loop(sc->effect, "DrawSrgbDecompress"))
+        while (gs_effect_loop(sc->effect, "DrawD65P3"))
             gs_draw_sprite(sc->tex, 0, 0, 0);
     }
 

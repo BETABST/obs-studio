@@ -158,7 +158,11 @@ static void add_video_encoder_params(struct ffmpeg_muxer *stream, os_process_arg
 	case VIDEO_CS_DEFAULT:
 	case VIDEO_CS_709:
 		pri = AVCOL_PRI_BT709;
+#ifdef __APPLE__
+		trc = AVCOL_TRC_IEC61966_2_1;
+#else
 		trc = AVCOL_TRC_BT709;
+#endif
 		spc = AVCOL_SPC_BT709;
 		break;
 	case VIDEO_CS_SRGB:

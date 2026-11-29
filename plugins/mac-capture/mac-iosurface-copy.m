@@ -70,13 +70,8 @@ static bool copy_rectangle(struct mac_iosurface_copy *copy, gs_texture_t *source
     gs_enable_framebuffer_srgb(srgb);
     gs_texrender_end(copy->gl_target);
 
-    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    if (fence) {
-        glFlush();
-        copy->in_flight_fence = fence;
-        copy->texture = gs_texrender_get_texture(copy->gl_target);
-        return true;
-    }
+    // Release the IOSurface back to WindowServer / captured application immediately (~0.15ms)
+    // so OBS never holds the target app's swapchain buffer across frame boundaries.
     glFinish();
     copy->texture = gs_texrender_get_texture(copy->gl_target);
     return false;
