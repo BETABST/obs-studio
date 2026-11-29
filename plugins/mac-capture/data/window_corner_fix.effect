@@ -54,13 +54,13 @@ float4 PSPatchCorners(VertexData vert_in) : TARGET
                 inside = image.Sample(window_sampler, float2(x, y) / uv_to_pixel);
             }
             source = float4(srgb_nonlinear_to_linear(inside.rgb) / max(inside.a, 0.001), 1.0);
-            source.rgb = saturate(d65p3_to_rec709(source.rgb));
+            source.rgb = saturate(source.rgb);
             return source;
         }
     }
 
     source.rgb = srgb_nonlinear_to_linear(source.rgb) / max(source.a, 0.001);
-    source.rgb = saturate(d65p3_to_rec709(source.rgb)) * source.a;
+    source.rgb = saturate(source.rgb) * source.a;
     if (corner && corner_mode == 3 && source.a < 1.0) {
         source.rgb = source.rgb + srgb_nonlinear_to_linear(fill_color) * (1.0 - source.a);
         source.a = 1.0;

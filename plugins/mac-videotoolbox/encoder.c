@@ -183,14 +183,17 @@ static CFStringRef obs_to_vt_primaries(enum video_colorspace cs)
 static CFStringRef obs_to_vt_transfer(enum video_colorspace cs)
 {
 	switch (cs) {
-	case VIDEO_CS_SRGB:
-		return kCVImageBufferTransferFunction_sRGB;
+	case VIDEO_CS_601:
+		return kCVImageBufferTransferFunction_ITU_R_709_2;
 	case VIDEO_CS_2100_PQ:
 		return kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ;
 	case VIDEO_CS_2100_HLG:
 		return kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+	case VIDEO_CS_DEFAULT:
+	case VIDEO_CS_709:
+	case VIDEO_CS_SRGB:
 	default:
-		return kCVImageBufferTransferFunction_ITU_R_709_2;
+		return kCVImageBufferTransferFunction_sRGB;
 	}
 }
 

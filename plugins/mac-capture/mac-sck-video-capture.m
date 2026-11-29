@@ -358,7 +358,7 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
 
     CGColorRef background = CGColorGetConstantColor(kCGColorClear);
     [sc->stream_properties setShowsCursor:!sc->hide_cursor];
-    [sc->stream_properties setColorSpaceName:kCGColorSpaceDisplayP3];
+    [sc->stream_properties setColorSpaceName:kCGColorSpaceSRGB];
     [sc->stream_properties setBackgroundColor:background];
     configure_frame_pacing(sc, refresh_display);
 
@@ -686,7 +686,7 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_render(void *data, gs_e
     } else {
         gs_eparam_t *param = gs_effect_get_param_by_name(sc->effect, "image");
         gs_effect_set_texture(param, sc->tex);
-        while (gs_effect_loop(sc->effect, "DrawD65P3"))
+        while (gs_effect_loop(sc->effect, "DrawSrgbDecompress"))
             gs_draw_sprite(sc->tex, 0, 0, 0);
     }
 
