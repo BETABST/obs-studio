@@ -189,7 +189,11 @@ API_AVAILABLE(macos(12.5))
 static void configure_window_resolution(struct screen_capture *sc, SCContentFilter *filter, CGRect bounds,
                                         CGDirectDisplayID display)
 {
-    sc->window_points = bounds.size;
+    if (!screen_capture_is_stage_manager_strip_size(bounds.size)) {
+        sc->window_points = bounds.size;
+    } else if (screen_capture_is_stage_manager_strip_size(sc->window_points)) {
+        sc->window_points = CGSizeMake(1920.0, 1080.0);
+    }
     sc->window_native_scale = display_backing_scale(display);
     sc->last_sample_content_size = CGSizeZero;
     sc->last_sample_scale = 0;
@@ -222,6 +226,13 @@ API_AVAILABLE(macos(12.5)) static void read_window_identity(struct screen_captur
                                                       : obs_data_get_string(settings, "owner_name")];
     sc->window_title = [[NSString alloc] initWithUTF8String:obs_data_has_user_value(settings, "window_title") ? title
                                                  : obs_data_get_string(settings, "window_name")];
+    double saved_w = obs_data_get_double(settings, "window_width_pt");
+    double saved_h = obs_data_get_double(settings, "window_height_pt");
+    CGSize saved_size = CGSizeMake(saved_w, saved_h);
+    if (!screen_capture_is_stage_manager_strip_size(saved_size) &&
+        screen_capture_is_stage_manager_strip_size(sc->window_points)) {
+        sc->window_points = saved_size;
+    }
 }
 
 API_AVAILABLE(macos(12.5)) static void save_window_identity(struct screen_capture *sc, SCWindow *window)
@@ -231,6 +242,10 @@ API_AVAILABLE(macos(12.5)) static void save_window_identity(struct screen_captur
     obs_data_set_string(settings, "window_bundle_id", (window.owningApplication.bundleIdentifier ?: @"").UTF8String);
     obs_data_set_string(settings, "window_owner_name", (window.owningApplication.applicationName ?: @"").UTF8String);
     obs_data_set_string(settings, "window_title", (window.title ?: @"").UTF8String);
+    if (!screen_capture_is_stage_manager_strip_size(window.frame.size)) {
+        obs_data_set_double(settings, "window_width_pt", window.frame.size.width);
+        obs_data_set_double(settings, "window_height_pt", window.frame.size.height);
+    }
     read_window_identity(sc, settings);
     obs_data_release(settings);
 }
@@ -583,9 +598,16 @@ API_AVAILABLE(macos(12.5)) static void schedule_capture_reconnect(struct screen_
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
             bool target_lost = false;
+            CGRect live_bounds = CGRectZero;
             if (!failed && type == ScreenCaptureWindowStream) {
                 CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window_id);
                 target_lost = !windows || CFArrayGetCount(windows) == 0;
+                if (!target_lost) {
+                    CFDictionaryRef info = CFArrayGetValueAtIndex(windows, 0);
+                    CFDictionaryRef rect = info ? CFDictionaryGetValue(info, kCGWindowBounds) : NULL;
+                    if (rect)
+                        CGRectMakeWithDictionaryRepresentation(rect, &live_bounds);
+                }
                 if (windows)
                     CFRelease(windows);
             } else if (!failed) {
@@ -595,6 +617,52 @@ API_AVAILABLE(macos(12.5)) static void schedule_capture_reconnect(struct screen_
             }
 
             if (!failed && !target_lost) {
+                if (type == ScreenCaptureWindowStream &&
+                    !screen_capture_is_stage_manager_strip_size(live_bounds.size)) {
+                    @synchronized (sc->capture_delegate) {
+                        if (sc->capture_delegate.sc == sc && sc->disp && sc->stream_properties &&
+                            sc->window == window_id) {
+                            pthread_mutex_lock(&sc->mutex);
+                            CGSize old_points = sc->window_points;
+                            double native_scale = sc->window_native_scale > 0 ? sc->window_native_scale : 2.0;
+                            CGSize new_pixels = window_resolution_target(sc->resolution_mode, live_bounds.size,
+                                                                         native_scale);
+                            bool points_changed = fabs(live_bounds.size.width - old_points.width) > 1.0 ||
+                                                  fabs(live_bounds.size.height - old_points.height) > 1.0;
+                            bool pixels_changed = isfinite(new_pixels.width) && isfinite(new_pixels.height) &&
+                                                  new_pixels.width > 0 && new_pixels.height > 0 &&
+                                                  !CGSizeEqualToSize(sc->frame.size, new_pixels);
+                            if (points_changed)
+                                sc->window_points = live_bounds.size;
+                            if (pixels_changed)
+                                sc->frame.size = new_pixels;
+                            pthread_mutex_unlock(&sc->mutex);
+
+                            if (points_changed) {
+                                obs_data_t *settings = obs_source_get_settings(source);
+                                if (settings) {
+                                    obs_data_set_double(settings, "window_width_pt", live_bounds.size.width);
+                                    obs_data_set_double(settings, "window_height_pt", live_bounds.size.height);
+                                    obs_data_release(settings);
+                                }
+                            }
+                            if (pixels_changed) {
+                                [sc->stream_properties setWidth:(size_t) new_pixels.width];
+                                [sc->stream_properties setHeight:(size_t) new_pixels.height];
+                                MACCAP_LOG(LOG_INFO,
+                                           "Updated window resolution from live bounds: %.0fx%.0f pt at %.2fx -> %.0fx%.0f px",
+                                           live_bounds.size.width, live_bounds.size.height, native_scale,
+                                           new_pixels.width, new_pixels.height);
+                                [sc->disp updateConfiguration:sc->stream_properties
+                                            completionHandler:^(NSError *update_error) {
+                                                if (update_error)
+                                                    MACCAP_ERR("Failed to update stream dimensions: %s",
+                                                               update_error.localizedDescription.UTF8String);
+                                            }];
+                            }
+                        }
+                    }
+                }
                 os_atomic_set_bool(&sc->reconnect_pending, false);
                 obs_source_release(source);
                 return;

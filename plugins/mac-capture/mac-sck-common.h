@@ -109,6 +109,11 @@ void screen_capture_stop_target_keepalive(struct screen_capture *sc);
 API_AVAILABLE(macos(12.5))
 bool screen_capture_is_stage_manager_proxy_window(SCWindow *window, NSArray<SCWindow *> *all_windows);
 
+static inline bool screen_capture_is_stage_manager_strip_size(CGSize size)
+{
+    return !isfinite(size.width) || !isfinite(size.height) || size.width < 320.0 || size.height < 240.0;
+}
+
 API_AVAILABLE(macos(12.5))
 bool screen_capture_start_stream(struct screen_capture *sc, SCStream *stream, bool video, bool audio);
 

@@ -536,7 +536,10 @@ API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture
         if (points.width <= 0 || points.height <= 0 || content_changed || scale_changed) {
             CGSize updated = window_geometry_in_points(sc->window);
             if (updated.width > 0 && updated.height > 0) {
-                points = updated;
+                if (!screen_capture_is_stage_manager_strip_size(updated) ||
+                    screen_capture_is_stage_manager_strip_size(points)) {
+                    points = updated;
+                }
                 if (content_size.width > 0)
                     sc->last_sample_content_size = content_size;
                 if (sample_scale > 0)
