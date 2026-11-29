@@ -397,7 +397,7 @@ void device_present(gs_device_t *device)
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, info->src_fbos[index]);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, info->dst_fbos[index]);
-    glBlitFramebuffer(0, 0, width, height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw_fbo);
     glFlush();
