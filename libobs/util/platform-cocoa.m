@@ -62,9 +62,9 @@ static inline void ensure_realtime_thread_policy(void)
     if (g_mach_tb.numer && g_mach_tb.denom) {
         double ns_to_abs = (double) g_mach_tb.denom / (double) g_mach_tb.numer;
         thread_time_constraint_policy_data_t policy;
-        policy.period = (uint32_t) (16666667.0 * ns_to_abs);
-        policy.computation = (uint32_t) (3000000.0 * ns_to_abs);
-        policy.constraint = (uint32_t) (16666667.0 * ns_to_abs);
+        policy.period = (uint32_t) (8333333.0 * ns_to_abs);
+        policy.computation = (uint32_t) (2000000.0 * ns_to_abs);
+        policy.constraint = (uint32_t) (8333333.0 * ns_to_abs);
         policy.preemptible = TRUE;
         thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
                           (thread_policy_t) &policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
