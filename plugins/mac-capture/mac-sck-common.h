@@ -111,7 +111,7 @@ bool screen_capture_is_stage_manager_proxy_window(SCWindow *window, NSArray<SCWi
 
 static inline bool screen_capture_is_stage_manager_strip_size(CGSize size)
 {
-    return !isfinite(size.width) || !isfinite(size.height) || size.width < 320.0 || size.height < 240.0;
+    return !isfinite(size.width) || !isfinite(size.height) || size.width < 800.0 || size.height < 600.0;
 }
 
 API_AVAILABLE(macos(12.5))

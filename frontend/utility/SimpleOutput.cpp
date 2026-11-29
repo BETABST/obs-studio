@@ -509,7 +509,7 @@ void SimpleOutput::UpdateRecordingSettings_apple(int quality)
 	obs_data_set_string(settings, "profile", "high");
 	obs_data_set_int(settings, "quality", quality);
 	obs_data_set_bool(settings, "limit_bitrate", true);
-	obs_data_set_int(settings, "max_bitrate", quality >= 70 ? 55000 : 28000);
+	obs_data_set_int(settings, "max_bitrate", quality >= 65 ? 32000 : 18000);
 	obs_data_set_double(settings, "max_bitrate_window", 1.5);
 	obs_data_set_bool(settings, "bframes", true);
 	obs_data_set_int(settings, "spatial_aq_mode", 3);
@@ -525,7 +525,7 @@ void SimpleOutput::UpdateRecordingSettings_apple_hevc(int quality)
 	obs_data_set_string(settings, "profile", "main");
 	obs_data_set_int(settings, "quality", quality);
 	obs_data_set_bool(settings, "limit_bitrate", true);
-	obs_data_set_int(settings, "max_bitrate", quality >= 70 ? 50000 : 25000);
+	obs_data_set_int(settings, "max_bitrate", quality >= 65 ? 28000 : 16000);
 	obs_data_set_double(settings, "max_bitrate_window", 1.5);
 	obs_data_set_bool(settings, "bframes", true);
 	obs_data_set_int(settings, "spatial_aq_mode", 3);
@@ -548,7 +548,7 @@ void SimpleOutput::UpdateRecordingSettings()
 {
 	bool ultra_hq = (videoQuality == "HQ") || (videoQuality == "UltraHQ");
 	int crf = CalcCRF(ultra_hq ? 16 : 21);
-	int apple_quality = ultra_hq ? 76 : 64;
+	int apple_quality = ultra_hq ? 68 : 58;
 
 	if (astrcmp_n(videoEncoder.c_str(), "x264", 4) == 0) {
 		UpdateRecordingSettings_x264_crf(crf);
