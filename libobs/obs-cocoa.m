@@ -417,6 +417,7 @@ static const macOS_glyph_desc_t key_glyphs[(keyCodeMask >> 8)] = {
 struct obs_hotkeys_platform {
     volatile long refs;
     CFMachPortRef eventTap;
+    bool has_key_event_tap;
     bool is_key_down[OBS_KEY_LAST_VALUE];
     TISInputSourceRef tis;
     CFDataRef layout_data;
@@ -436,6 +437,7 @@ static pthread_mutex_t direct_fn_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool direct_fn_requested = true;
 static volatile bool direct_fn_enabled;
 static volatile bool media_key_down[OBS_KEY_LAST_VALUE];
+static volatile uint64_t media_key_hold_until_ns[OBS_KEY_LAST_VALUE];
 static volatile bool carbon_key_down[OBS_KEY_LAST_VALUE];
 static volatile uint64_t carbon_key_hold_until_ns[OBS_KEY_LAST_VALUE];
 static io_connect_t direct_fn_connection;
@@ -839,8 +841,11 @@ static CGEventRef KeyboardEventProc(CGEventTapProxy proxy __unused, CGEventType 
                 uint32_t data = (uint32_t)media_event.data1;
                 obs_key_t key = function_key_for_media_key(data >> 16);
                 unsigned int state = (data >> 8) & 0xff;
-                if (key != OBS_KEY_NONE && (state == 0x0a || state == 0x0b))
+                if (key != OBS_KEY_NONE && (state == 0x0a || state == 0x0b)) {
+                    if (state == 0x0a)
+                        media_key_hold_until_ns[key] = os_gettime_ns() + 65000000ULL;
                     os_atomic_set_bool(&media_key_down[key], state == 0x0a);
+                }
             }
             break;
         }
@@ -912,19 +917,22 @@ bool obs_hotkeys_platform_init(struct obs_core_hotkeys *hotkeys)
                                                   CGEventMaskBit(kCGEventFlagsChanged) |
                                                   CGEventMaskBit(NSEventTypeSystemDefined),
                                               KeyboardEventProc, platform);
-        if (!platform->eventTap) {
-            blog(LOG_WARNING, "[hotkeys-cocoa]: Couldn't create hotkey event tap.");
-            hotkeys_release(platform);
-            platform = NULL;
-            return false;
-        }
+        platform->has_key_event_tap = platform->eventTap != NULL;
+    }
+    if (!platform->eventTap) {
+        // NSEventTypeSystemDefined (media/function keys on Keychron & Apple keyboards) does not require
+        // Input Monitoring permission when tapped with ListenOnly. Combine it with Carbon EventHotKey fallback.
+        platform->eventTap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly,
+                                              CGEventMaskBit(NSEventTypeSystemDefined), KeyboardEventProc, platform);
+        blog(LOG_INFO,
+             "[hotkeys-cocoa]: No Input Monitoring permission; using SystemDefined media-key tap (%s) + Carbon EventHotKey fallback.",
+             platform->eventTap ? "active" : "unavailable");
+    }
+    if (platform->eventTap) {
         CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, platform->eventTap, 0);
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
         CFRelease(source);
-
         CGEventTapEnable(platform->eventTap, true);
-    } else {
-        blog(LOG_INFO, "[hotkeys-cocoa]: No Input Monitoring permission; using Carbon EventHotKey fallback for global hotkeys.");
     }
 
     platform->tis = TISCopyCurrentKeyboardLayoutInputSource();
@@ -1024,15 +1032,18 @@ bool obs_hotkeys_platform_is_pressed(obs_hotkeys_platform_t *platform, obs_key_t
         return false;
     }
 
-    if (!platform->eventTap) {
+    if (!platform->has_key_event_tap) {
         sync_carbon_hotkeys_if_needed();
     }
 
+    uint64_t now_ns = os_gettime_ns();
     bool carbon_pressed = os_atomic_load_bool(&carbon_key_down[key]) ||
-                          (carbon_key_hold_until_ns[key] != 0 && os_gettime_ns() < carbon_key_hold_until_ns[key]);
+                          (carbon_key_hold_until_ns[key] != 0 && now_ns < carbon_key_hold_until_ns[key]);
+    bool media_pressed = obs_hotkeys_mac_get_direct_fn_keys() &&
+                         (os_atomic_load_bool(&media_key_down[key]) ||
+                          (media_key_hold_until_ns[key] != 0 && now_ns < media_key_hold_until_ns[key]));
 
-    return platform->is_key_down[key] || carbon_pressed ||
-           (obs_hotkeys_mac_get_direct_fn_keys() && os_atomic_load_bool(&media_key_down[key]));
+    return platform->is_key_down[key] || carbon_pressed || media_pressed;
 }
 
 static void unichar_to_utf8(const UniChar *character, char *buffer)
