@@ -35,6 +35,8 @@ void window_corner_set_visibility(obs_properties_t *props, bool visible, struct 
 uint32_t window_corner_output_height(const struct window_corner_settings *corner, uint32_t height);
 uint32_t window_titlebar_crop_pixels(const struct window_corner_settings *corner, uint32_t width, uint32_t height,
                                      CGSize window_points);
+uint32_t window_titlebar_crop_in_capture(const struct window_corner_settings *corner, uint32_t width,
+                                         uint32_t height, CGRect parent, CGRect capture);
 uint32_t window_effective_output_height(const struct window_corner_settings *corner, uint32_t width, uint32_t height,
                                         CGSize window_points, uint32_t *top_crop);
 void window_corner_fill_bgra(const struct window_corner_settings *corner, uint8_t *pixels, uint32_t width,

@@ -44,6 +44,16 @@ API_AVAILABLE(macos(12.5))
 
 @end
 
+struct screen_capture_window_geometry {
+    CGRect parent;
+    CGRect capture;
+    CGRect child_bounds;
+    CGRect source_rect;
+    CGDirectDisplayID display;
+    double backing_scale;
+    bool proxy;
+};
+
 struct API_AVAILABLE(macos(12.5)) screen_capture {
     obs_source_t *source;
 
@@ -58,9 +68,14 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     ScreenCaptureFramePacing frame_pacing;
     WindowResolutionMode resolution_mode;
     CGSize window_points;
+    struct screen_capture_window_geometry window_geometry;
+    struct screen_capture_window_geometry pending_window_geometry;
+    struct screen_capture_window_geometry current_window_geometry;
+    struct screen_capture_window_geometry rendered_window_geometry;
+    uint64_t stream_generation;
+    bool window_update_pending;
+    uint64_t window_update_time;
     double window_native_scale;
-    CGSize last_sample_content_size;
-    double last_sample_scale;
 
     NSRect frame;
     bool hide_cursor;
@@ -109,10 +124,12 @@ void screen_capture_stop_target_keepalive(struct screen_capture *sc);
 API_AVAILABLE(macos(12.5))
 bool screen_capture_is_stage_manager_proxy_window(SCWindow *window, NSArray<SCWindow *> *all_windows);
 
-static inline bool screen_capture_is_stage_manager_strip_size(CGSize size)
+static inline bool screen_capture_has_window_size(CGSize size)
 {
-    return !isfinite(size.width) || !isfinite(size.height) || size.width < 800.0 || size.height < 600.0;
+    return isfinite(size.width) && isfinite(size.height) && size.width > 0 && size.height > 0;
 }
+
+bool screen_capture_read_window_geometry(CGWindowID window, pid_t pid, struct screen_capture_window_geometry *geometry);
 
 API_AVAILABLE(macos(12.5))
 bool screen_capture_start_stream(struct screen_capture *sc, SCStream *stream, bool video, bool audio);

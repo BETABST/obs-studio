@@ -463,53 +463,150 @@ bool build_application_list(struct screen_capture *sc, obs_properties_t *props)
 
 #pragma mark - audio/video
 
-static CGSize window_geometry_in_points(CGWindowID window)
+static CGRect quartz_window_bounds(NSDictionary *info)
 {
-    if (window == kCGNullWindowID)
-        return CGSizeZero;
-
-    CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window);
-    if (!windows)
-        return CGSizeZero;
-
     CGRect bounds = CGRectZero;
-    if (CFArrayGetCount(windows)) {
-        CFDictionaryRef info = CFArrayGetValueAtIndex(windows, 0);
-        CFDictionaryRef rect = CFDictionaryGetValue(info, kCGWindowBounds);
-        if (rect)
-            CGRectMakeWithDictionaryRepresentation(rect, &bounds);
-    }
-    CFRelease(windows);
-    return bounds.size;
+    NSDictionary *value = info[(__bridge NSString *) kCGWindowBounds];
+    if (value)
+        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef) value, &bounds);
+    return bounds;
 }
 
-static bool read_video_sample_geometry(CMSampleBufferRef sample, CGSize *content_size, double *scale)
+static bool stage_manager_strip(CGRect window, CGRect display)
+{
+    if (CGRectIsEmpty(display) || !CGRectIntersectsRect(window, display))
+        return false;
+    CGFloat left = CGRectGetMinX(window) - CGRectGetMinX(display);
+    CGFloat right = CGRectGetMaxX(display) - CGRectGetMaxX(window);
+    return fmin(fabs(left), fabs(right)) <= 64.0 && window.size.width <= display.size.width * 0.4;
+}
+
+bool screen_capture_read_window_geometry(CGWindowID window, pid_t pid, struct screen_capture_window_geometry *geometry)
+{
+    *geometry = (struct screen_capture_window_geometry) {0};
+    if (window == kCGNullWindowID)
+        return false;
+
+    NSArray *windows = (NSArray *) CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    NSUInteger index = windows ? [windows indexOfObjectPassingTest:^BOOL(NSDictionary *info, NSUInteger i __unused,
+                                                                          BOOL *stop __unused) {
+        return [info[(__bridge NSString *) kCGWindowNumber] unsignedIntValue] == window &&
+               [info[(__bridge NSString *) kCGWindowOwnerPID] intValue] == pid;
+    }] : NSNotFound;
+    bool onscreen = index != NSNotFound;
+    NSArray *hidden_windows = onscreen ? nil : (NSArray *) CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow,
+                                                                                     window);
+    NSDictionary *parent = onscreen ? windows[index] : hidden_windows.firstObject;
+    if (!parent || [parent[(__bridge NSString *) kCGWindowOwnerPID] intValue] != pid) {
+        [hidden_windows release];
+        [windows release];
+        return false;
+    }
+
+    CGRect bounds = quartz_window_bounds(parent);
+    NSInteger parentLayer = [parent[(__bridge NSString *) kCGWindowLayer] integerValue];
+    [hidden_windows release];
+    geometry->parent = geometry->capture = bounds;
+    if (!screen_capture_has_window_size(bounds.size)) {
+        [windows release];
+        return true;
+    }
+
+    CGDirectDisplayID displays[32];
+    uint32_t count = 0;
+    CGDirectDisplayID fullDisplay = 0;
+    CGFloat bestArea = 0;
+    if (CGGetDisplaysWithRect(bounds, 32, displays, &count) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < count; ++i) {
+            CGRect display = CGDisplayBounds(displays[i]);
+            CGRect overlap = CGRectIntersection(display, bounds);
+            CGFloat area = CGRectIsNull(overlap) ? 0 : overlap.size.width * overlap.size.height;
+            if (area > bestArea) {
+                bestArea = area;
+                geometry->display = displays[i];
+            }
+            if (CGRectContainsRect(display, bounds))
+                fullDisplay = displays[i];
+        }
+    }
+
+    if (geometry->display && stage_manager_strip(bounds, CGDisplayBounds(geometry->display))) {
+        for (NSDictionary *info in windows) {
+            if (![info[(__bridge NSString *) kCGWindowOwnerName] isEqualToString:@"WindowManager"])
+                continue;
+            CGRect card = quartz_window_bounds(info);
+            if (fabs(card.origin.x - bounds.origin.x) <= 4 && fabs(card.origin.y - bounds.origin.y) <= 4 &&
+                fabs(card.size.width - bounds.size.width) <= 4 && fabs(card.size.height - bounds.size.height) <= 4) {
+                geometry->proxy = true;
+                break;
+            }
+        }
+    }
+
+    if (fullDisplay)
+        geometry->display = fullDisplay;
+    if (geometry->display) {
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(geometry->display);
+        if (mode) {
+            size_t width = CGDisplayModeGetWidth(mode);
+            size_t pixels = CGDisplayModeGetPixelWidth(mode);
+            geometry->backing_scale = width ? fmax(1.0, (double) pixels / (double) width) : 1;
+            CGDisplayModeRelease(mode);
+        }
+    }
+    if (onscreen && !geometry->proxy && geometry->display) {
+        CGRect clip = CGDisplayBounds(geometry->display);
+        CGRect capture = CGRectIntersection(bounds, clip);
+        if (@available(macOS 14.2, *)) {
+            /* Quartz has no public parent ID. Use adjoining transient windows to size the
+             * crop, while the SCContentFilter remains responsible for which children appear. */
+            for (NSUInteger i = 0; i < index; ++i) {
+                NSDictionary *info = windows[i];
+                if ([info[(__bridge NSString *) kCGWindowOwnerPID] intValue] != pid ||
+                    ![info[(__bridge NSString *) kCGWindowIsOnscreen] boolValue])
+                    continue;
+                CGRect child = quartz_window_bounds(info);
+                NSInteger layer = [info[(__bridge NSString *) kCGWindowLayer] integerValue];
+                bool possibleChild = layer > parentLayer ||
+                    (layer == parentLayer && child.size.width < bounds.size.width &&
+                     child.size.height < bounds.size.height);
+                if (possibleChild && !CGRectIsEmpty(child) &&
+                    CGRectIntersectsRect(CGRectInset(bounds, -2, -2), child)) {
+                    CGRect visibleChild = CGRectIntersection(child, clip);
+                    if (!CGRectIsEmpty(visibleChild) && !CGRectContainsRect(bounds, visibleChild)) {
+                        capture = CGRectUnion(capture, visibleChild);
+                        geometry->child_bounds = CGRectIsEmpty(geometry->child_bounds)
+                            ? visibleChild : CGRectUnion(geometry->child_bounds, visibleChild);
+                    }
+                }
+            }
+        }
+        geometry->capture = capture;
+        geometry->source_rect = CGRectOffset(capture, -clip.origin.x, -clip.origin.y);
+    }
+    [windows release];
+    return true;
+}
+
+static bool is_complete_video_sample(CMSampleBufferRef sample, uint64_t minimum_time)
 {
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
     if (!attachments || !CFArrayGetCount(attachments))
         return true;
-    CFDictionaryRef frame = CFArrayGetValueAtIndex(attachments, 0);
 
+    CFDictionaryRef frame = CFArrayGetValueAtIndex(attachments, 0);
     CFNumberRef status = CFDictionaryGetValue(frame, SCStreamFrameInfoStatus);
-    int64_t frame_status;
-    if (status && CFGetTypeID(status) == CFNumberGetTypeID() &&
-        CFNumberGetValue(status, kCFNumberSInt64Type, &frame_status) && frame_status != SCFrameStatusComplete)
+    int64_t frame_status = SCFrameStatusComplete;
+    if (status && CFGetTypeID(status) == CFNumberGetTypeID())
+        CFNumberGetValue(status, kCFNumberSInt64Type, &frame_status);
+    if (frame_status != SCFrameStatusComplete && frame_status != SCFrameStatusStarted)
         return false;
 
-    CFDictionaryRef rect = CFDictionaryGetValue(frame, SCStreamFrameInfoContentRect);
-    CGRect content = CGRectZero;
-    if (rect && CFGetTypeID(rect) == CFDictionaryGetTypeID() &&
-        CGRectMakeWithDictionaryRepresentation(rect, &content) &&
-        isfinite(content.size.width) && isfinite(content.size.height) &&
-        content.size.width > 0 && content.size.height > 0)
-        *content_size = content.size;
-
-    CFNumberRef factor = CFDictionaryGetValue(frame, SCStreamFrameInfoScaleFactor);
-    double value;
-    if (factor && CFGetTypeID(factor) == CFNumberGetTypeID() &&
-        CFNumberGetValue(factor, kCFNumberDoubleType, &value) && isfinite(value) && value >= 1.0 && value <= 4.0)
-        *scale = value;
-    return true;
+    CFNumberRef time = CFDictionaryGetValue(frame, SCStreamFrameInfoDisplayTime);
+    int64_t display_time = 0;
+    return !minimum_time || !time || CFGetTypeID(time) != CFNumberGetTypeID() ||
+           !CFNumberGetValue(time, kCFNumberSInt64Type, &display_time) || (uint64_t) display_time >= minimum_time;
 }
 
 API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture *sc, CMSampleBufferRef sample_buffer)
@@ -519,40 +616,13 @@ API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture
     if (!frame_surface)
         return;
 
-    CGSize content_size = CGSizeZero;
-    double sample_scale = 0;
-    if (!read_video_sample_geometry(sample_buffer, &content_size, &sample_scale))
+    bool window = sc->capture_type == ScreenCaptureWindowStream;
+    if (!is_complete_video_sample(sample_buffer, window ? sc->window_update_time : 0))
         return;
-
-    const bool window = sc->capture_type == ScreenCaptureWindowStream;
-    CGSize points = sc->window_points;
-    CGSize dimensions;
-    if (window) {
-        // The serial callback owns the metadata cache. The renderer reads the published points under the frame mutex.
-        bool content_changed = content_size.width > 0 &&
-            (fabs(content_size.width - sc->last_sample_content_size.width) > 0.5 ||
-             fabs(content_size.height - sc->last_sample_content_size.height) > 0.5);
-        bool scale_changed = sample_scale > 0 && fabs(sample_scale - sc->last_sample_scale) > 0.001;
-        if (points.width <= 0 || points.height <= 0 || content_changed || scale_changed) {
-            CGSize updated = window_geometry_in_points(sc->window);
-            if (updated.width > 0 && updated.height > 0) {
-                if (!screen_capture_is_stage_manager_strip_size(updated) ||
-                    screen_capture_is_stage_manager_strip_size(points)) {
-                    points = updated;
-                }
-                if (content_size.width > 0)
-                    sc->last_sample_content_size = content_size;
-                if (sample_scale > 0)
-                    sc->last_sample_scale = sample_scale;
-            }
-        }
-        if (sample_scale > 0)
-            sc->window_native_scale = sample_scale;
-        dimensions = window_resolution_target(sc->resolution_mode, points, sc->window_native_scale);
-    } else {
-        dimensions = CGSizeMake((CGFloat) CVPixelBufferGetWidth(image_buffer),
-                                (CGFloat) CVPixelBufferGetHeight(image_buffer));
-    }
+    size_t width = CVPixelBufferGetWidth(image_buffer);
+    size_t height = CVPixelBufferGetHeight(image_buffer);
+    if (window && (width != sc->stream_properties.width || height != sc->stream_properties.height))
+        return;
 
     CFRetain(frame_surface);
     IOSurfaceIncrementUseCount(frame_surface);
@@ -560,25 +630,15 @@ API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture
         mac_iosurface_release(frame_surface);
         return;
     }
-    bool resize = isfinite(dimensions.width) && isfinite(dimensions.height) && dimensions.width > 0 &&
-                  dimensions.height > 0 && !CGSizeEqualToSize(sc->frame.size, dimensions);
-    if (resize)
-        sc->frame.size = dimensions;
     if (window)
-        sc->window_points = points;
+        sc->current_window_geometry = sc->window_update_pending
+            ? sc->pending_window_geometry : sc->window_geometry;
+    else
+        sc->frame.size = CGSizeMake((CGFloat) width, (CGFloat) height);
     IOSurfaceRef prev_current = sc->current;
     sc->current = frame_surface;
     pthread_mutex_unlock(&sc->mutex);
     mac_iosurface_release(prev_current);
-
-    if (resize) {
-        [sc->stream_properties setWidth:(size_t) dimensions.width];
-        [sc->stream_properties setHeight:(size_t) dimensions.height];
-        [sc->disp updateConfiguration:sc->stream_properties completionHandler:^(NSError *error) {
-            if (error)
-                MACCAP_ERR("Failed to update stream dimensions: %s", error.localizedDescription.UTF8String);
-        }];
-    }
 }
 
 void screen_stream_audio_update(struct screen_capture *sc, CMSampleBufferRef sample_buffer)

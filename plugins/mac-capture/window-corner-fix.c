@@ -125,6 +125,29 @@ uint32_t window_titlebar_crop_pixels(const struct window_corner_settings *corner
     return pixels < height - min_visible ? pixels : 0;
 }
 
+uint32_t window_titlebar_crop_in_capture(const struct window_corner_settings *corner, uint32_t width,
+                                         uint32_t height, CGRect parent, CGRect capture)
+{
+    if (CGRectIsEmpty(parent) || CGRectIsEmpty(capture))
+        return 0;
+    if (CGRectEqualToRect(parent, capture))
+        return window_titlebar_crop_pixels(corner, width, height, parent.size);
+    /* Cropping the whole top strip here would also remove a popover above the window. */
+    if (CGRectGetMinY(capture) < CGRectGetMinY(parent))
+        return 0;
+
+    double scale_x = (double) width / capture.size.width;
+    double scale_y = (double) height / capture.size.height;
+    uint32_t parent_width = (uint32_t) llround(parent.size.width * scale_x);
+    uint32_t parent_height = (uint32_t) llround(parent.size.height * scale_y);
+    uint32_t crop = window_titlebar_crop_pixels(corner, parent_width, parent_height, parent.size);
+    if (!crop)
+        return 0;
+
+    double visible_crop = crop + (CGRectGetMinY(parent) - CGRectGetMinY(capture)) * scale_y;
+    return visible_crop > 0 && visible_crop < height - 16.0 ? (uint32_t) llround(visible_crop) : 0;
+}
+
 uint32_t window_effective_output_height(const struct window_corner_settings *corner, uint32_t width, uint32_t height,
                                         CGSize window_points, uint32_t *top_crop)
 {

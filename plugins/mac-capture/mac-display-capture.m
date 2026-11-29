@@ -308,8 +308,11 @@ static void display_capture_video_tick(void *data, float seconds)
 
     struct display_capture *dc = data;
 
-    if (pthread_mutex_lock(&dc->mutex))
+    obs_enter_graphics();
+    if (!mac_iosurface_copy_ready(&dc->snapshot) || pthread_mutex_trylock(&dc->mutex)) {
+        obs_leave_graphics();
         return;
+    }
     IOSurfaceRef surface = dc->current;
     dc->current = NULL;
     bool on_screen = dc->on_screen;
@@ -318,6 +321,7 @@ static void display_capture_video_tick(void *data, float seconds)
 
     if (!obs_source_showing(dc->source) || (requires_window(dc->crop) && !on_screen)) {
         mac_iosurface_release(surface);
+        obs_leave_graphics();
         return;
     }
 
@@ -352,7 +356,6 @@ static void display_capture_video_tick(void *data, float seconds)
             break;
     }
 
-    obs_enter_graphics();
     dc->tex = mac_iosurface_copy_take(&dc->snapshot, surface);
     if (dc->tex) {
         float width = (float) gs_texture_get_width(dc->tex);

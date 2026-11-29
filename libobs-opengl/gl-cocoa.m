@@ -16,36 +16,262 @@
 ******************************************************************************/
 
 #include "gl-subsystem.h"
+#include <util/platform.h>
 #include <OpenGL/OpenGL.h>
 #include <dispatch/dispatch.h>
-#include <pthread.h>
+#include <stdatomic.h>
 
 #import <Cocoa/Cocoa.h>
-#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <IOSurface/IOSurface.h>
 #import <CoreVideo/CoreVideo.h>
 
 #define PRESENT_BUFFER_COUNT 3
 
-struct gl_windowinfo {
+@interface OBSGLPresentFrame : NSObject {
+@public
+    id<MTLTexture> texture;
+    atomic_bool busy;
+}
+@end
+
+@implementation OBSGLPresentFrame
+- (void)dealloc
+{
+    [texture release];
+    [super dealloc];
+}
+@end
+
+@interface OBSGLPresenter : NSObject {
+@public
     NSView *view;
-    NSOpenGLContext *context;
+    CAMetalLayer *layer;
+    id<MTLCommandQueue> commandQueue;
+    dispatch_queue_t queue;
+    NSTimer *timer;
+    OBSGLPresentFrame *pending;
+    bool taskPending;
+    bool refreshing;
+    bool stopped;
+    uint64_t generation;
+    uint64_t drawableGeneration;
+    CGSize pixelSize;
+    atomic_bool visible;
+}
+- (void)start;
+- (void)stop;
+- (void)refresh;
+- (void)setPixelSize:(CGSize)size;
+- (void)enqueue:(OBSGLPresentFrame *)frame;
+@end
+
+@implementation OBSGLPresenter
+- (void)dealloc
+{
+    [layer release];
+    [commandQueue release];
+    dispatch_release(queue);
+    [super dealloc];
+}
+
+- (void)refresh
+{
+    CGSize size;
+    uint64_t epoch;
+    @synchronized (self) {
+        if (stopped) {
+            return;
+        }
+        size = pixelSize;
+        epoch = generation;
+    }
+
+    NSWindow *window = view.window;
+    NSRect bounds = view.bounds;
+    bool ready = window && layer.superlayer && !window.miniaturized && !view.hiddenOrHasHiddenAncestor &&
+                 (window.occlusionState & NSWindowOcclusionStateVisible) && size.width > 0 && size.height > 0;
+    if (ready) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.frame = bounds;
+        layer.contentsScale = window.backingScaleFactor;
+        if (!CGSizeEqualToSize(layer.drawableSize, size)) {
+            layer.drawableSize = size;
+        }
+        [CATransaction commit];
+    }
+
+    @synchronized (self) {
+        drawableGeneration = ready && generation == epoch ? epoch : 0;
+        atomic_store(&visible, drawableGeneration != 0);
+    }
+}
+
+- (void)start
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @synchronized (self) {
+            if (stopped) {
+                return;
+            }
+        }
+        view.wantsLayer = YES;
+        [view.layer addSublayer:layer];
+        timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *unused __unused) {
+            [self refresh];
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+        [self refresh];
+    });
+}
+
+- (void)stop
+{
+    @synchronized (self) {
+        stopped = true;
+        atomic_store(&visible, false);
+        if (pending) {
+            atomic_store(&pending->busy, false);
+            [pending release];
+            pending = nil;
+        }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [timer invalidate];
+        timer = nil;
+        [layer removeFromSuperlayer];
+        [view release];
+        view = nil;
+    });
+}
+
+- (void)setPixelSize:(CGSize)size
+{
+    @synchronized (self) {
+        pixelSize = size;
+        ++generation;
+        atomic_store(&visible, false);
+        if (pending) {
+            atomic_store(&pending->busy, false);
+            [pending release];
+            pending = nil;
+        }
+        if (refreshing) {
+            return;
+        }
+        refreshing = true;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @synchronized (self) {
+            refreshing = false;
+        }
+        [self refresh];
+    });
+}
+
+- (void)enqueue:(OBSGLPresentFrame *)frame
+{
+    @synchronized (self) {
+        if (stopped || !atomic_load(&visible)) {
+            return;
+        }
+        if (pending) {
+            atomic_store(&pending->busy, false);
+            [pending release];
+        }
+        atomic_store(&frame->busy, true);
+        pending = [frame retain];
+        if (taskPending) {
+            return;
+        }
+        taskPending = true;
+    }
+
+    dispatch_async(queue, ^{
+        // nextDrawable may block while the compositor is busy. The OBS graphics thread
+        // continues independently and can replace the queued frame until a drawable is available.
+        for (;;) {
+            @autoreleasepool {
+                uint64_t epoch;
+                @synchronized (self) {
+                    if (!pending || stopped) {
+                        taskPending = false;
+                        return;
+                    }
+                    epoch = generation;
+                }
+                id<CAMetalDrawable> drawable = [layer nextDrawable];
+                OBSGLPresentFrame *frameToPresent = nil;
+                @synchronized (self) {
+                    if (generation != epoch || !pending) {
+                        continue;
+                    }
+                    frameToPresent = pending;
+                    pending = nil;
+                }
+
+                id<MTLCommandBuffer> buffer = nil;
+                if (drawable && drawable.texture.width == frameToPresent->texture.width &&
+                    drawable.texture.height == frameToPresent->texture.height) {
+                    buffer = [commandQueue commandBuffer];
+                    id<MTLBlitCommandEncoder> blit = [buffer blitCommandEncoder];
+                    if (blit) {
+                        [blit copyFromTexture:frameToPresent->texture sourceSlice:0 sourceLevel:0
+                                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                   sourceSize:MTLSizeMake(drawable.texture.width, drawable.texture.height, 1)
+                                    toTexture:drawable.texture destinationSlice:0 destinationLevel:0
+                            destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        [blit endEncoding];
+                    } else {
+                        buffer = nil;
+                    }
+                }
+
+                @synchronized (self) {
+                    if (buffer && !stopped && drawableGeneration == epoch && generation == epoch) {
+                        [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                            if (completed.status == MTLCommandBufferStatusError) {
+                                blog(LOG_WARNING, "OpenGL preview presentation failed: %s",
+                                     completed.error.localizedDescription.UTF8String ?: "");
+                            }
+                            atomic_store(&frameToPresent->busy, false);
+                        }];
+                        [buffer presentDrawable:drawable];
+                        [buffer commit];
+                    } else {
+                        atomic_store(&frameToPresent->busy, false);
+                    }
+                }
+                [frameToPresent release];
+            }
+        }
+    });
+}
+@end
+
+struct gl_present_slot {
+    OBSGLPresentFrame *frame;
+    GLuint texture;
+    GLuint fbo;
+    GLsync fence;
+    uint64_t sequence;
+};
+
+struct gl_windowinfo {
+    OBSGLPresenter *presenter;
     gs_texture_t *texture;
-    gs_texture_t *textures[PRESENT_BUFFER_COUNT];
-    IOSurfaceRef surfaces[PRESENT_BUFFER_COUNT];
-    GLuint surface_textures[PRESENT_BUFFER_COUNT];
-    GLuint src_fbos[PRESENT_BUFFER_COUNT];
-    GLuint dst_fbos[PRESENT_BUFFER_COUNT];
-    unsigned int back_index;
-    bool shutting_down;
-    pthread_mutex_t present_mutex;
-    dispatch_queue_t present_queue;
-    dispatch_block_t drawable_update;
+    GLuint source_fbo;
+    struct gl_present_slot slots[PRESENT_BUFFER_COUNT];
+    uint64_t sequence;
+    uint64_t published_sequence;
+    uint64_t retry_after;
 };
 
 struct gl_platform {
     NSOpenGLContext *context;
+    id<MTLCommandQueue> present_queue;
 };
 
 static NSOpenGLContext *gl_context_create(NSOpenGLContext *share)
@@ -95,6 +321,9 @@ struct gl_platform *gl_platform_create(gs_device_t *device __unused, uint32_t ad
 
     struct gl_platform *platform = bzalloc(sizeof(struct gl_platform));
     platform->context = context;
+    id<MTLDevice> metalDevice = MTLCreateSystemDefaultDevice();
+    platform->present_queue = [metalDevice newCommandQueue];
+    [metalDevice release];
     return platform;
 }
 
@@ -103,62 +332,76 @@ void gl_platform_destroy(struct gl_platform *platform)
     if (!platform)
         return;
 
+    [platform->present_queue release];
     [platform->context release];
     platform->context = nil;
 
     bfree(platform);
 }
 
-static void drain_present_queue(struct gl_windowinfo *info, bool shutdown)
+static void deletePresentBuffers(gs_texture_t *texture, GLuint fbo, struct gl_present_slot *slots)
 {
-    pthread_mutex_lock(&info->present_mutex);
-    info->shutting_down = shutdown;
-    pthread_mutex_unlock(&info->present_mutex);
-}
-
-static void delete_present_buffers(struct gl_windowinfo *info)
-{
-    if (info->src_fbos[0] || info->src_fbos[1] || info->src_fbos[2]) {
-        gl_delete_framebuffers(PRESENT_BUFFER_COUNT, info->src_fbos);
-        memset(info->src_fbos, 0, sizeof(info->src_fbos));
+    if (fbo) {
+        gl_delete_framebuffers(1, &fbo);
     }
-    if (info->dst_fbos[0] || info->dst_fbos[1] || info->dst_fbos[2]) {
-        gl_delete_framebuffers(PRESENT_BUFFER_COUNT, info->dst_fbos);
-        memset(info->dst_fbos, 0, sizeof(info->dst_fbos));
-    }
-    if (info->surface_textures[0] || info->surface_textures[1] || info->surface_textures[2]) {
-        gl_delete_textures(PRESENT_BUFFER_COUNT, info->surface_textures);
-        memset(info->surface_textures, 0, sizeof(info->surface_textures));
+    if (texture) {
+        gs_texture_destroy(texture);
     }
     for (size_t i = 0; i < PRESENT_BUFFER_COUNT; ++i) {
-        gs_texture_destroy(info->textures[i]);
-        info->textures[i] = NULL;
-        if (info->surfaces[i]) {
-            CFRelease(info->surfaces[i]);
-            info->surfaces[i] = NULL;
+        struct gl_present_slot *slot = &slots[i];
+        if (slot->fence) {
+            glDeleteSync(slot->fence);
         }
-    }
-    info->texture = NULL;
-}
-
-static void cancel_drawable_update(struct gl_windowinfo *info)
-{
-    if (info->drawable_update) {
-        dispatch_block_cancel(info->drawable_update);
-        Block_release(info->drawable_update);
-        info->drawable_update = NULL;
+        if (slot->fbo) {
+            gl_delete_framebuffers(1, &slot->fbo);
+        }
+        if (slot->texture) {
+            gl_delete_textures(1, &slot->texture);
+        }
+        [slot->frame release];
     }
 }
 
-static IOSurfaceRef create_present_iosurface(uint32_t width, uint32_t height)
+static IOSurfaceRef createPresentSurface(uint32_t width, uint32_t height)
 {
-    NSDictionary *props = @{
+    return IOSurfaceCreate((CFDictionaryRef) @{
         (id) kIOSurfaceWidth: @(width),
         (id) kIOSurfaceHeight: @(height),
-        (id) kIOSurfaceBytesPerElement: @(4),
-        (id) kIOSurfacePixelFormat: @((uint32_t) kCVPixelFormatType_32BGRA),
-    };
-    return IOSurfaceCreate((CFDictionaryRef) props);
+        (id) kIOSurfaceBytesPerElement: @4,
+        (id) kIOSurfacePixelFormat: @(kCVPixelFormatType_32BGRA),
+    });
+}
+
+static bool createPresentSlot(struct gl_present_slot *slot, id<MTLDevice> metal, uint32_t width, uint32_t height)
+{
+    IOSurfaceRef surface = createPresentSurface(width, height);
+    if (!surface) {
+        return false;
+    }
+
+    slot->frame = [[OBSGLPresentFrame alloc] init];
+    atomic_init(&slot->frame->busy, false);
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:width
+                                                                                        height:height
+                                                                                     mipmapped:NO];
+    descriptor.storageMode = MTLStorageModeShared;
+    slot->frame->texture = [metal newTextureWithDescriptor:descriptor iosurface:surface plane:0];
+    bool ready = slot->frame->texture && gl_gen_textures(1, &slot->texture) && gl_gen_framebuffers(1, &slot->fbo);
+    if (ready) {
+        CGLContextObj context = [[NSOpenGLContext currentContext] CGLContextObj];
+        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, slot->texture);
+        ready = CGLTexImageIOSurface2D(context, GL_TEXTURE_RECTANGLE_ARB, GL_RGBA8, width, height, GL_BGRA,
+                                      GL_UNSIGNED_INT_8_8_8_8_REV, surface, 0) == kCGLNoError;
+        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAX_LEVEL, 0);
+        if (ready) {
+            glBindFramebuffer(GL_FRAMEBUFFER, slot->fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE_ARB, slot->texture, 0);
+            ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        }
+    }
+    CFRelease(surface);
+    return ready;
 }
 
 static bool updateSwapchainFramebuffer(gs_swapchain_t *swap)
@@ -166,155 +409,129 @@ static bool updateSwapchainFramebuffer(gs_swapchain_t *swap)
     struct gl_windowinfo *info = swap->wi;
     const uint32_t width = swap->info.cx;
     const uint32_t height = swap->info.cy;
-    if (!width || !height)
+    if (!width || !height) {
         return false;
-
-    drain_present_queue(info, false);
-
-    gs_texture_t *textures[PRESENT_BUFFER_COUNT] = {0};
-    IOSurfaceRef surfaces[PRESENT_BUFFER_COUNT] = {0};
-    GLuint surface_textures[PRESENT_BUFFER_COUNT] = {0};
-    GLuint src_fbos[PRESENT_BUFFER_COUNT] = {0};
-    GLuint dst_fbos[PRESENT_BUFFER_COUNT] = {0};
-
-    bool ready = gl_gen_textures(PRESENT_BUFFER_COUNT, surface_textures) &&
-                 gl_gen_framebuffers(PRESENT_BUFFER_COUNT, src_fbos) &&
-                 gl_gen_framebuffers(PRESENT_BUFFER_COUNT, dst_fbos);
-
-    CGLContextObj cgl_ctx = [[NSOpenGLContext currentContext] CGLContextObj];
-    for (size_t i = 0; ready && i < PRESENT_BUFFER_COUNT; ++i) {
-        textures[i] = device_texture_create(swap->device, width, height, swap->info.format, 1, NULL, GS_RENDER_TARGET);
-        surfaces[i] = create_present_iosurface(width, height);
-        if (!textures[i] || !surfaces[i]) {
-            ready = false;
-            break;
-        }
-
-        glBindFramebuffer(GL_FRAMEBUFFER, src_fbos[i]);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i]->texture, 0);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            ready = false;
-            break;
-        }
-
-        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, surface_textures[i]);
-        CGLError err = CGLTexImageIOSurface2D(cgl_ctx, GL_TEXTURE_RECTANGLE_ARB, GL_RGBA8, width, height, GL_BGRA,
-                                              GL_UNSIGNED_INT_8_8_8_8_REV, surfaces[i], 0);
-        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAX_LEVEL, 0);
-        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, 0);
-        if (err != kCGLNoError) {
-            ready = false;
-            break;
-        }
-
-        glBindFramebuffer(GL_FRAMEBUFFER, dst_fbos[i]);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE_ARB, surface_textures[i], 0);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            ready = false;
-            break;
-        }
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (info->texture && gs_texture_get_width(info->texture) == width && gs_texture_get_height(info->texture) == height) {
+        return true;
+    }
+
+    GLint prev_read_fbo = 0;
+    GLint prev_draw_fbo = 0;
+    GLint prev_rect = 0;
+    GLint prev_2d = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+    glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &prev_rect);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_2d);
+
+    struct gl_present_slot slots[PRESENT_BUFFER_COUNT] = {0};
+    GLuint source_fbo = 0;
+    gs_texture_t *texture = device_texture_create(swap->device, width, height, swap->info.format, 1, NULL,
+                                                  GS_RENDER_TARGET);
+    bool ready = texture && gl_gen_framebuffers(1, &source_fbo);
+    if (ready) {
+        glBindFramebuffer(GL_FRAMEBUFFER, source_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture->texture, 0);
+        ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    for (size_t i = 0; ready && i < PRESENT_BUFFER_COUNT; ++i) {
+        ready = createPresentSlot(&slots[i], info->presenter->commandQueue.device, width, height);
+    }
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw_fbo);
+    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, prev_rect);
+    glBindTexture(GL_TEXTURE_2D, prev_2d);
 
     if (!ready) {
-        gl_delete_framebuffers(PRESENT_BUFFER_COUNT, src_fbos);
-        gl_delete_framebuffers(PRESENT_BUFFER_COUNT, dst_fbos);
-        gl_delete_textures(PRESENT_BUFFER_COUNT, surface_textures);
-        for (size_t i = 0; i < PRESENT_BUFFER_COUNT; ++i) {
-            gs_texture_destroy(textures[i]);
-            if (surfaces[i])
-                CFRelease(surfaces[i]);
-        }
-        blog(LOG_ERROR, "Unable to allocate IOSurface-backed preview framebuffers");
+        deletePresentBuffers(texture, source_fbo, slots);
+        info->retry_after = os_gettime_ns() + 250000000;
+        blog(LOG_WARNING, "Unable to allocate IOSurface-backed preview framebuffers");
         return false;
     }
 
-    if (swap->device->cur_swap == swap)
-        device_set_render_target(swap->device, textures[0], NULL);
-    delete_present_buffers(info);
-    memcpy(info->textures, textures, sizeof(textures));
-    memcpy(info->surfaces, surfaces, sizeof(surfaces));
-    memcpy(info->surface_textures, surface_textures, sizeof(surface_textures));
-    memcpy(info->src_fbos, src_fbos, sizeof(src_fbos));
-    memcpy(info->dst_fbos, dst_fbos, sizeof(dst_fbos));
-    info->back_index = 0;
-    info->texture = textures[0];
+    [info->presenter setPixelSize:CGSizeMake(width, height)];
+    if (swap->device->cur_swap == swap) {
+        device_set_render_target(swap->device, texture, NULL);
+    }
+    deletePresentBuffers(info->texture, info->source_fbo, info->slots);
+    info->texture = texture;
+    info->source_fbo = source_fbo;
+    memcpy(info->slots, slots, sizeof(slots));
+    info->retry_after = 0;
     return true;
 }
 
 bool gl_platform_init_swapchain(struct gs_swap_chain *swap)
 {
-    return updateSwapchainFramebuffer(swap);
+    id<MTLCommandQueue> queue = swap->device->plat->present_queue;
+    if (!queue) {
+        return false;
+    }
+
+    OBSGLPresenter *presenter = swap->wi->presenter;
+    presenter->commandQueue = [queue retain];
+    presenter->layer = [[CAMetalLayer alloc] init];
+    presenter->layer.device = queue.device;
+    presenter->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    presenter->layer.framebufferOnly = NO;
+    presenter->layer.opaque = YES;
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    presenter->layer.colorspace = colorSpace;
+    CGColorSpaceRelease(colorSpace);
+
+    if (!updateSwapchainFramebuffer(swap)) {
+        return false;
+    }
+    [presenter start];
+    return true;
 }
 
 void gl_platform_cleanup_swapchain(struct gs_swap_chain *swap)
 {
     struct gl_windowinfo *info = swap->wi;
-    if (!info)
+    if (!info) {
         return;
-
-    cancel_drawable_update(info);
-    drain_present_queue(info, true);
-
-    if (swap->device->cur_render_target) {
-        for (size_t i = 0; i < PRESENT_BUFFER_COUNT; ++i) {
-            if (swap->device->cur_render_target == info->textures[i]) {
-                device_set_render_target(swap->device, NULL, NULL);
-                break;
-            }
-        }
     }
-    delete_present_buffers(info);
+    [info->presenter stop];
+    if (info->texture && swap->device->cur_render_target == info->texture) {
+        device_set_render_target(swap->device, NULL, NULL);
+    }
+    deletePresentBuffers(info->texture, info->source_fbo, info->slots);
 }
 
 struct gl_windowinfo *gl_windowinfo_create(const struct gs_init_data *info)
 {
-    if (!(info && info->window.view)) {
+    if (!info || !info->window.view) {
         return NULL;
     }
-
-    NSView *projectorView = info->window.view;
-
-    dispatch_block_t configure_layer = ^{
-        projectorView.wantsLayer = YES;
-        projectorView.layer.contentsGravity = @"resize";
-        projectorView.layer.opaque = YES;
-        projectorView.layer.actions = @{@"contents": [NSNull null]};
-        if (projectorView.window) {
-            projectorView.window.colorSpace = NSColorSpace.sRGBColorSpace;
-        }
-    };
-    if (NSThread.isMainThread)
-        configure_layer();
-    else
-        dispatch_sync(dispatch_get_main_queue(), configure_layer);
 
     struct gl_windowinfo *windowInfo = bzalloc(sizeof(struct gl_windowinfo));
-    if (pthread_mutex_init(&windowInfo->present_mutex, NULL) != 0) {
-        bfree(windowInfo);
-        return NULL;
-    }
+    OBSGLPresenter *presenter = [[OBSGLPresenter alloc] init];
+    presenter->view = [(NSView *) info->window.view retain];
     dispatch_queue_attr_t attributes =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    windowInfo->present_queue = dispatch_queue_create("org.obsproject.opengl.present", attributes);
-    windowInfo->view = projectorView;
+    presenter->queue = dispatch_queue_create("org.obsproject.opengl.present", attributes);
+    atomic_init(&presenter->visible, false);
+    windowInfo->presenter = presenter;
     return windowInfo;
 }
 
 void gl_windowinfo_destroy(struct gl_windowinfo *windowInfo)
 {
-    if (!windowInfo)
+    if (!windowInfo) {
         return;
-
-    dispatch_release(windowInfo->present_queue);
-    pthread_mutex_destroy(&windowInfo->present_mutex);
+    }
+    [windowInfo->presenter release];
     bfree(windowInfo);
 }
 
 void gl_update(gs_device_t *device)
 {
-    if (device && device->cur_swap)
+    if (device && device->cur_swap) {
         updateSwapchainFramebuffer(device->cur_swap);
+    }
 }
 
 void gl_clear_context(gs_device_t *device __unused)
@@ -360,61 +577,108 @@ void device_load_swapchain(gs_device_t *device, gs_swapchain_t *swap)
     }
 }
 
+static void publishCompletedFrame(struct gl_windowinfo *info)
+{
+    struct gl_present_slot *latest = NULL;
+    for (size_t i = 0; i < PRESENT_BUFFER_COUNT; ++i) {
+        struct gl_present_slot *slot = &info->slots[i];
+        if (!slot->fence) {
+            continue;
+        }
+        GLenum status = glClientWaitSync(slot->fence, 0, 0);
+        if (status == GL_TIMEOUT_EXPIRED) {
+            continue;
+        }
+        if (status == GL_WAIT_FAILED) {
+            glFinish();
+        }
+        glDeleteSync(slot->fence);
+        slot->fence = NULL;
+        if (!latest || slot->sequence > latest->sequence) {
+            latest = slot;
+        }
+    }
+    if (latest && latest->sequence > info->published_sequence) {
+        info->published_sequence = latest->sequence;
+        [info->presenter enqueue:latest->frame];
+    }
+}
+
 bool device_is_present_ready(gs_device_t *device)
 {
-    if (!device || !device->cur_swap || !device->cur_swap->wi)
+    if (!device || !device->cur_swap) {
         return false;
-    // When OBS is in the background (user is playing a 120Hz game in the foreground) or occluded,
-    // skip the 60Hz OpenGL preview drawable flush so WindowServer dedicates 100% of its 120Hz
-    // composition budget to the active game. Recording and streaming continue at full frame rate.
-    if (!NSApp.active)
+    }
+    gs_swapchain_t *swap = device->cur_swap;
+    struct gl_windowinfo *info = swap->wi;
+    if (!info) {
         return false;
-    NSView *view = device->cur_swap->wi->view;
-    NSWindow *window = view ? view.window : nil;
-    if (window && !(window.occlusionState & NSWindowOcclusionStateVisible))
-        return false;
-    return true;
+    }
+
+    if (!info->texture || gs_texture_get_width(info->texture) != swap->info.cx ||
+        gs_texture_get_height(info->texture) != swap->info.cy) {
+        if (os_gettime_ns() < info->retry_after || !updateSwapchainFramebuffer(swap)) {
+            return false;
+        }
+    }
+    publishCompletedFrame(info);
+    return atomic_load(&info->presenter->visible);
 }
 
 void device_present(gs_device_t *device)
 {
-    if (!device || !device->cur_swap)
+    if (!device || !device->cur_swap) {
         return;
+    }
 
-    const gs_swapchain_t *swap = device->cur_swap;
-    struct gl_windowinfo *info = swap->wi;
-    const unsigned int index = info->back_index;
-    if (!info->textures[index] || !info->surfaces[index] || !info->src_fbos[index] || !info->dst_fbos[index])
+    struct gl_windowinfo *info = device->cur_swap->wi;
+    if (!info || !info->texture || !atomic_load(&info->presenter->visible)) {
         return;
+    }
 
-    const uint32_t width = gs_texture_get_width(info->textures[index]);
-    const uint32_t height = gs_texture_get_height(info->textures[index]);
+    publishCompletedFrame(info);
+    struct gl_present_slot *slot = NULL;
+    for (size_t i = 0; i < PRESENT_BUFFER_COUNT; ++i) {
+        struct gl_present_slot *candidate = &info->slots[i];
+        if (!candidate->fence && !atomic_load(&candidate->frame->busy)) {
+            slot = candidate;
+            break;
+        }
+    }
+    if (!slot) {
+        return;
+    }
 
+    const uint32_t width = gs_texture_get_width(info->texture);
+    const uint32_t height = gs_texture_get_height(info->texture);
     GLint prev_read_fbo = 0;
     GLint prev_draw_fbo = 0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, info->src_fbos[index]);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, info->dst_fbos[index]);
+    const bool scissor = glIsEnabled(GL_SCISSOR_TEST);
+    const bool srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, info->source_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->fbo);
     glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw_fbo);
-    glFlush();
-
-    IOSurfaceRef surface = info->surfaces[index];
-    CFRetain(surface);
-    NSView *view = [info->view retain];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        view.layer.contents = (id) surface;
-        [view release];
-        CFRelease(surface);
-    });
-
-    const unsigned int next_back = (index + 1u) % PRESENT_BUFFER_COUNT;
-    info->back_index = next_back;
-    info->texture = info->textures[next_back];
-    device_set_render_target(device, info->texture, NULL);
+    if (scissor) {
+        glEnable(GL_SCISSOR_TEST);
+    }
+    if (srgb) {
+        glEnable(GL_FRAMEBUFFER_SRGB);
+    }
+    slot->sequence = ++info->sequence;
+    slot->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (slot->fence) {
+        glFlush();
+    } else {
+        glFinish();
+        info->published_sequence = slot->sequence;
+        [info->presenter enqueue:slot->frame];
+    }
 }
 
 bool device_is_monitor_hdr(gs_device_t *device __unused, void *monitor __unused)
@@ -425,9 +689,9 @@ bool device_is_monitor_hdr(gs_device_t *device __unused, void *monitor __unused)
 void gl_getclientsize(const struct gs_swap_chain *swap, uint32_t *width, uint32_t *height)
 {
     if (width)
-        *width = swap->info.cx;
+        *width = gs_texture_get_width(swap->wi->texture);
     if (height)
-        *height = swap->info.cy;
+        *height = gs_texture_get_height(swap->wi->texture);
 }
 
 static bool iosurface_formats(OSType format, enum gs_color_format *gs_format, GLenum *color_format,

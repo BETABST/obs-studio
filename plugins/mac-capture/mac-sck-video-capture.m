@@ -2,6 +2,8 @@
 #include "mac-sck-frame-pacing.h"
 #include "window-utils.h"
 
+#include <mach/mach_time.h>
+
 #include <graphics/vec2.h>
 #include <graphics/vec3.h>
 #include <util/dstr.h>
@@ -22,6 +24,9 @@ API_AVAILABLE(macos(12.5)) static void destroy_screen_stream(struct screen_captu
         sc->audio_disp = nil;
         [sc->disp release];
         sc->disp = nil;
+        ++sc->stream_generation;
+        sc->window_update_pending = false;
+        sc->window_update_time = 0;
     }
 
     if (sc->stream_properties) {
@@ -29,17 +34,20 @@ API_AVAILABLE(macos(12.5)) static void destroy_screen_stream(struct screen_captu
         sc->stream_properties = NULL;
     }
 
-    if (sc->frame_pacing == ScreenCaptureLegacyZeroCopy || gs_get_device_type() == GS_DEVICE_OPENGL)
-        gs_texture_destroy(sc->tex);
+    if (sc->prev) {
+        /* Finish the last displayed frame after any older retirement. */
+        if (!mac_iosurface_copy_ready(&sc->snapshot))
+            mac_iosurface_copy_destroy(&sc->snapshot);
+        mac_iosurface_copy_retire(&sc->snapshot, sc->prev);
+        sc->prev = NULL;
+    }
     mac_iosurface_copy_destroy(&sc->snapshot);
+    if (sc->frame_pacing == ScreenCaptureLegacyZeroCopy)
+        gs_texture_destroy(sc->tex);
     sc->tex = NULL;
 
     mac_iosurface_release(sc->current);
     sc->current = NULL;
-    if (sc->prev) {
-        CFRelease(sc->prev);
-        sc->prev = NULL;
-    }
 }
 
 API_AVAILABLE(macos(12.5)) static void sck_video_capture_destroy(void *data)
@@ -133,84 +141,94 @@ static int32_t display_mode_refresh_rate(CGDirectDisplayID display)
 static int32_t screen_refresh_rate(CGDirectDisplayID target)
 {
     int32_t rate = display_mode_refresh_rate(target);
-    for (NSScreen *screen in NSScreen.screens) {
-        CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
-        if (target && display != target)
-            continue;
-        NSInteger maximum = screen.maximumFramesPerSecond;
-        if (maximum > rate && maximum <= INT32_MAX)
-            rate = (int32_t) maximum;
-        int32_t cg_rate = display_mode_refresh_rate(display);
-        if (cg_rate > rate)
-            rate = cg_rate;
+    if (rate > 0)
+        return rate;
+    CGDirectDisplayID display = target ?: CGMainDisplayID();
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
+    if (current && modes) {
+        size_t width = CGDisplayModeGetPixelWidth(current);
+        size_t height = CGDisplayModeGetPixelHeight(current);
+        for (CFIndex i = 0, count = CFArrayGetCount(modes); i < count; ++i) {
+            CGDisplayModeRef mode = (CGDisplayModeRef) CFArrayGetValueAtIndex(modes, i);
+            if (CGDisplayModeGetPixelWidth(mode) != width || CGDisplayModeGetPixelHeight(mode) != height)
+                continue;
+            double hz = CGDisplayModeGetRefreshRate(mode);
+            if (isfinite(hz) && hz > rate && hz <= (double) INT32_MAX)
+                rate = (int32_t) lround(hz);
+        }
     }
-    if (rate <= 60) {
-        int32_t main_rate = display_mode_refresh_rate(CGMainDisplayID());
-        if (main_rate > rate)
-            rate = main_rate;
-    }
+    if (modes)
+        CFRelease(modes);
+    if (current)
+        CGDisplayModeRelease(current);
     return rate > 0 ? rate : 60;
+}
+
+static CMTime frame_interval(ScreenCaptureFramePacing pacing, CGDirectDisplayID target)
+{
+    struct obs_video_info video = {0};
+    bool has_video = obs_get_video_info(&video) && video.fps_num && video.fps_den && video.fps_num <= INT32_MAX;
+    CMTime interval = has_video ? CMTimeMake(video.fps_den, (int32_t) video.fps_num) : CMTimeMake(1, 60);
+    if (pacing == ScreenCaptureHighRefresh && has_video)
+        return screen_capture_high_refresh_interval(video.fps_num, video.fps_den, screen_refresh_rate(target));
+    if (pacing == ScreenCaptureLegacyZeroCopy)
+        return CMTimeMultiplyByFloat64(interval, 0.9);
+    return interval;
 }
 
 API_AVAILABLE(macos(12.5))
 static void configure_frame_pacing(struct screen_capture *sc, CGDirectDisplayID target)
 {
-    bool legacy = sc->frame_pacing == ScreenCaptureLegacyZeroCopy;
-    sc->stream_properties.queueDepth = legacy ? 8 : 6;
-    struct obs_video_info video = {0};
-    bool has_video = obs_get_video_info(&video) && video.fps_num && video.fps_den && video.fps_num <= INT32_MAX;
-    CMTime interval = has_video ? CMTimeMake(video.fps_den, (int32_t) video.fps_num) : CMTimeMake(1, 60);
-    if (sc->frame_pacing == ScreenCaptureHighRefresh && has_video) {
-        int32_t display_hz = screen_refresh_rate(target);
-        double obs_fps = (double) video.fps_num / (double) video.fps_den;
-        if (display_hz > 0 && obs_fps > 0.0 && obs_fps <= (double) display_hz) {
-            interval = CMTimeMake(video.fps_den, (int32_t) video.fps_num);
-        } else {
-            interval = screen_capture_harmonic_interval(video.fps_num, video.fps_den, display_hz);
-        }
-    } else if (legacy) {
-        interval = CMTimeMultiplyByFloat64(interval, 0.9);
-    }
+    sc->stream_properties.queueDepth = sc->frame_pacing == ScreenCaptureLegacyZeroCopy ? 8 : 6;
+    CMTime interval = frame_interval(sc->frame_pacing, target);
     sc->stream_properties.minimumFrameInterval = interval;
     MACCAP_LOG(LOG_INFO, "Frame pacing mode %d, queue depth %ld, capture interval %.3f ms",
                (int) sc->frame_pacing, (long) sc->stream_properties.queueDepth, CMTimeGetSeconds(interval) * 1000.0);
 }
 
-static double display_backing_scale(CGDirectDisplayID display)
+static void save_window_size(obs_source_t *source, const struct screen_capture_window_geometry *geometry)
 {
-    for (NSScreen *screen in NSScreen.screens) {
-        if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == display)
-            return screen.backingScaleFactor;
+    if (geometry->proxy || !screen_capture_has_window_size(geometry->parent.size))
+        return;
+    obs_data_t *settings = obs_source_get_settings(source);
+    obs_data_set_double(settings, "window_width_pt", geometry->parent.size.width);
+    obs_data_set_double(settings, "window_height_pt", geometry->parent.size.height);
+    obs_data_release(settings);
+}
+
+static void keep_proxy_window_size(struct screen_capture_window_geometry *geometry, CGSize known_size)
+{
+    if (geometry->proxy && screen_capture_has_window_size(known_size)) {
+        geometry->parent.size = known_size;
+        geometry->capture = geometry->parent;
+        geometry->child_bounds = CGRectZero;
     }
-    return NSScreen.mainScreen ? NSScreen.mainScreen.backingScaleFactor : 1.0;
 }
 
 API_AVAILABLE(macos(12.5))
-static void configure_window_resolution(struct screen_capture *sc, SCContentFilter *filter, CGRect bounds,
-                                        CGDirectDisplayID display)
+static void configure_window_resolution(struct screen_capture *sc, SCContentFilter *filter,
+                                        struct screen_capture_window_geometry geometry)
 {
-    if (!screen_capture_is_stage_manager_strip_size(bounds.size)) {
-        sc->window_points = bounds.size;
-    } else if (screen_capture_is_stage_manager_strip_size(sc->window_points)) {
-        sc->window_points = CGSizeMake(1920.0, 1080.0);
-    }
-    sc->window_native_scale = display_backing_scale(display);
-    sc->last_sample_content_size = CGSizeZero;
-    sc->last_sample_scale = 0;
+    sc->window_geometry = geometry;
+    sc->window_points = geometry.parent.size;
+    sc->window_native_scale = geometry.backing_scale >= 1.0 ? geometry.backing_scale : 1.0;
     if (@available(macOS 14.0, *)) {
         float scale = filter.pointPixelScale;
         if (isfinite(scale) && scale >= 1.0f)
             sc->window_native_scale = scale;
         sc->stream_properties.captureResolution = sc->resolution_mode == WindowResolutionNominal1x
             ? SCCaptureResolutionNominal : SCCaptureResolutionBest;
+        sc->stream_properties.ignoreGlobalClipSingleWindow = CGRectIsEmpty(geometry.source_rect);
     }
 
-    CGSize pixels = window_resolution_target(sc->resolution_mode, sc->window_points, sc->window_native_scale);
-    sc->frame.size = pixels;
+    CGSize pixels = window_resolution_target(sc->resolution_mode, geometry.capture.size, sc->window_native_scale);
     sc->stream_properties.width = (size_t) pixels.width;
     sc->stream_properties.height = (size_t) pixels.height;
-    MACCAP_LOG(LOG_INFO, "Window resolution mode %d: %.0fx%.0f pt at native %.2fx, requesting %.0fx%.0f px",
-               (int) sc->resolution_mode, sc->window_points.width, sc->window_points.height, sc->window_native_scale,
+    sc->stream_properties.sourceRect = geometry.source_rect;
+    MACCAP_LOG(LOG_INFO, "Window capture on display %u (%s): %.0fx%.0f pt at %.2fx, requesting %.0fx%.0f px",
+               geometry.display, CGRectIsEmpty(geometry.source_rect) ? "independent" : "display",
+               geometry.capture.size.width, geometry.capture.size.height, sc->window_native_scale,
                pixels.width, pixels.height);
 }
 
@@ -229,8 +247,7 @@ API_AVAILABLE(macos(12.5)) static void read_window_identity(struct screen_captur
     double saved_w = obs_data_get_double(settings, "window_width_pt");
     double saved_h = obs_data_get_double(settings, "window_height_pt");
     CGSize saved_size = CGSizeMake(saved_w, saved_h);
-    if (!screen_capture_is_stage_manager_strip_size(saved_size) &&
-        screen_capture_is_stage_manager_strip_size(sc->window_points)) {
+    if (screen_capture_has_window_size(saved_size) && !screen_capture_has_window_size(sc->window_points)) {
         sc->window_points = saved_size;
     }
 }
@@ -242,10 +259,6 @@ API_AVAILABLE(macos(12.5)) static void save_window_identity(struct screen_captur
     obs_data_set_string(settings, "window_bundle_id", (window.owningApplication.bundleIdentifier ?: @"").UTF8String);
     obs_data_set_string(settings, "window_owner_name", (window.owningApplication.applicationName ?: @"").UTF8String);
     obs_data_set_string(settings, "window_title", (window.title ?: @"").UTF8String);
-    if (!screen_capture_is_stage_manager_strip_size(window.frame.size)) {
-        obs_data_set_double(settings, "window_width_pt", window.frame.size.width);
-        obs_data_set_double(settings, "window_height_pt", window.frame.size.height);
-    }
     read_window_identity(sc, settings);
     obs_data_release(settings);
 }
@@ -341,40 +354,42 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
             save_window_identity(sc, target_window);
             sc->target_application_pid = target_window.owningApplication.processID;
 
-            CGRect bounds = target_window.frame;
-            CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
-            uint32_t matching_displays = 0;
-            if (CGGetDisplaysWithPoint(center, 1, &refresh_display, &matching_displays) != kCGErrorSuccess ||
-                !matching_displays)
-                refresh_display = CGMainDisplayID();
+            struct screen_capture_window_geometry geometry;
+            if (!screen_capture_read_window_geometry(sc->window, sc->target_application_pid, &geometry) ||
+                !screen_capture_has_window_size(geometry.parent.size)) {
+                geometry = (struct screen_capture_window_geometry) {
+                    .parent = target_window.frame,
+                    .capture = target_window.frame,
+                };
+            }
+            geometry.proxy |= screen_capture_is_stage_manager_proxy_window(target_window, sc->shareable_content.windows);
+            if (geometry.proxy)
+                geometry.source_rect = CGRectZero;
+            keep_proxy_window_size(&geometry, sc->window_points);
+            if (!screen_capture_has_window_size(geometry.capture.size))
+                goto missing_target;
 
             SCDisplay *window_display = nil;
-            for (SCDisplay *candidate in sc->shareable_content.displays) {
-                if (candidate.displayID == refresh_display) {
-                    window_display = candidate;
-                    break;
+            if (!CGRectIsEmpty(geometry.source_rect)) {
+                for (SCDisplay *candidate in sc->shareable_content.displays) {
+                    if (candidate.displayID == geometry.display) {
+                        window_display = candidate;
+                        break;
+                    }
                 }
             }
-            if (!window_display)
-                window_display = sc->shareable_content.displays.firstObject;
-
-            CGRect local_rect = CGRectZero;
-            if (window_display && !screen_capture_is_stage_manager_strip_size(bounds.size)) {
-                CGRect disp_bounds = CGDisplayBounds(window_display.displayID);
-                local_rect = CGRectOffset(bounds, -disp_bounds.origin.x, -disp_bounds.origin.y);
-                local_rect = CGRectIntersection(local_rect, CGRectMake(0, 0, disp_bounds.size.width, disp_bounds.size.height));
-            }
-
-            if (window_display && local_rect.size.width >= 320.0 && local_rect.size.height >= 240.0) {
+            if (window_display) {
                 content_filter = [[SCContentFilter alloc] initWithDisplay:window_display
-                                                         includingWindows:@[target_window]];
-                sc->stream_properties.sourceRect = local_rect;
-                bounds.size = local_rect.size;
+                                                        includingWindows:@[target_window]];
             } else {
                 content_filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target_window];
+                geometry.source_rect = CGRectZero;
+                geometry.capture = geometry.parent;
+                geometry.child_bounds = CGRectZero;
             }
-
-            configure_window_resolution(sc, content_filter, bounds, refresh_display);
+            refresh_display = geometry.display ?: CGMainDisplayID();
+            configure_window_resolution(sc, content_filter, geometry);
+            save_window_size(sc->source, &geometry);
 
             if (@available(macOS 14.2, *))
                 [sc->stream_properties setIncludeChildWindows:YES];
@@ -489,7 +504,7 @@ static gs_effect_t *load_window_corner_effect(bool rectangle)
 
 API_AVAILABLE(macos(12.5)) static void configure_window_effects(struct screen_capture *sc)
 {
-    bool rectangle = gs_get_device_type() == GS_DEVICE_OPENGL;
+    bool rectangle = gs_get_device_type() == GS_DEVICE_OPENGL && sc->frame_pacing == ScreenCaptureLegacyZeroCopy;
     sc->effect = obs_get_base_effect(rectangle ? OBS_EFFECT_DEFAULT_RECT : OBS_EFFECT_DEFAULT);
     gs_effect_destroy(sc->corner_effect);
     sc->corner_effect = load_window_corner_effect(rectangle);
@@ -497,16 +512,20 @@ API_AVAILABLE(macos(12.5)) static void configure_window_effects(struct screen_ca
 
 static void update_window_output_size(struct screen_capture *sc)
 {
-    CGSize points;
-    pthread_mutex_lock(&sc->mutex);
-    points = sc->window_points;
-    pthread_mutex_unlock(&sc->mutex);
+    const struct screen_capture_window_geometry *geometry = &sc->rendered_window_geometry;
     uint32_t width = gs_texture_get_width(sc->tex);
     uint32_t height = gs_texture_get_height(sc->tex);
     uint32_t output_height = height;
     sc->window_top_crop = 0;
-    if (sc->corner_effect)
-        output_height = window_effective_output_height(&sc->corner, width, height, points, &sc->window_top_crop);
+    if (sc->corner_effect && screen_capture_has_window_size(geometry->capture.size)) {
+        sc->window_top_crop = window_titlebar_crop_in_capture(&sc->corner, width, height,
+                                                             geometry->parent, geometry->capture);
+        double crop_limit = CGRectGetMinY(geometry->capture) +
+            (height ? (double) sc->window_top_crop / height * CGRectGetHeight(geometry->capture) : 0);
+        if (!CGRectIsEmpty(geometry->child_bounds) && CGRectGetMinY(geometry->child_bounds) < crop_limit)
+            sc->window_top_crop = 0;
+        output_height = window_corner_output_height(&sc->corner, height - sc->window_top_crop);
+    }
     os_atomic_set_long(&sc->window_width, (long) width);
     os_atomic_set_long(&sc->window_output_height, (long) output_height);
 }
@@ -602,16 +621,77 @@ fail:
     return NULL;
 }
 
+static CGRect parent_in_capture(struct screen_capture_window_geometry geometry)
+{
+    return CGRectOffset(geometry.parent, -geometry.capture.origin.x, -geometry.capture.origin.y);
+}
+
+API_AVAILABLE(macos(12.5))
+static void update_window_configuration(struct screen_capture *sc, struct screen_capture_window_geometry geometry,
+                                        CMTime interval, CGSize pixel_size)
+{
+    if (sc->window_update_pending || !screen_capture_has_window_size(geometry.capture.size))
+        return;
+
+    bool show_cursor = !sc->hide_cursor;
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (front && sc->target_application_pid > 0 && front.processIdentifier != sc->target_application_pid)
+        show_cursor = false;
+    SCStreamConfiguration *configuration = sc->stream_properties;
+    const struct screen_capture_window_geometry previous = sc->window_geometry;
+    if (CGRectEqualToRect(configuration.sourceRect, geometry.source_rect) &&
+        configuration.showsCursor == show_cursor && configuration.width == (size_t) pixel_size.width &&
+        configuration.height == (size_t) pixel_size.height &&
+        CMTimeCompare(configuration.minimumFrameInterval, interval) == 0 &&
+        CGRectEqualToRect(parent_in_capture(previous), parent_in_capture(geometry)) &&
+        CGRectEqualToRect(previous.child_bounds, geometry.child_bounds))
+        return;
+
+    obs_source_t *source = obs_source_get_ref(sc->source);
+    if (!source)
+        return;
+    uint64_t generation = sc->stream_generation;
+    sc->window_update_pending = true;
+    sc->pending_window_geometry = geometry;
+    sc->window_update_time = mach_absolute_time();
+    configuration.sourceRect = geometry.source_rect;
+    configuration.showsCursor = show_cursor;
+    configuration.width = (size_t) pixel_size.width;
+    configuration.height = (size_t) pixel_size.height;
+    configuration.minimumFrameInterval = interval;
+    [sc->disp updateConfiguration:configuration completionHandler:^(NSError *error) {
+        @synchronized (sc->capture_delegate) {
+            if (sc->stream_generation == generation) {
+                sc->window_update_pending = false;
+                if (error) {
+                    os_atomic_set_bool(&sc->capture_failed, true);
+                    MACCAP_ERR("Failed to update window stream: %s", error.localizedDescription.UTF8String);
+                } else {
+                    sc->window_geometry = geometry;
+                    if (!CGSizeEqualToSize(sc->window_points, geometry.parent.size))
+                        save_window_size(sc->source, &geometry);
+                    sc->window_points = geometry.parent.size;
+                }
+            }
+        }
+        obs_source_release(source);
+    }];
+}
+
 API_AVAILABLE(macos(12.5)) static void schedule_capture_reconnect(struct screen_capture *sc)
 {
     uint64_t now = os_gettime_ns();
-    if (now - sc->last_reconnect_attempt_ns < 1500 * NSEC_PER_MSEC ||
+    uint64_t interval = sc->capture_type == ScreenCaptureWindowStream && !os_atomic_load_bool(&sc->capture_failed)
+        ? 500 * NSEC_PER_MSEC : 1500 * NSEC_PER_MSEC;
+    if (now - sc->last_reconnect_attempt_ns < interval ||
         os_atomic_load_bool(&sc->reconnect_pending) || !obs_source_showing(sc->source))
         return;
     sc->last_reconnect_attempt_ns = now;
 
     obs_enter_graphics();
+    uint64_t generation = sc->stream_generation;
     ScreenCaptureStreamType type = sc->capture_type;
+    ScreenCaptureFramePacing pacing = sc->frame_pacing;
     CGWindowID window_id = sc->window;
     pid_t application_pid = sc->target_application_pid;
     bool failed = os_atomic_load_bool(&sc->capture_failed) || !sc->disp;
@@ -631,104 +711,40 @@ API_AVAILABLE(macos(12.5)) static void schedule_capture_reconnect(struct screen_
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
             bool target_lost = false;
-            CGRect live_bounds = CGRectZero;
+            bool route_changed = false;
             if (!failed && type == ScreenCaptureWindowStream) {
-                CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window_id);
-                target_lost = !windows || CFArrayGetCount(windows) == 0;
+                struct screen_capture_window_geometry geometry;
+                target_lost = !screen_capture_read_window_geometry(window_id, application_pid, &geometry);
                 if (!target_lost) {
-                    CFDictionaryRef info = CFArrayGetValueAtIndex(windows, 0);
-                    CFDictionaryRef rect = info ? CFDictionaryGetValue(info, kCGWindowBounds) : NULL;
-                    if (rect)
-                        CGRectMakeWithDictionaryRepresentation(rect, &live_bounds);
+                    CMTime capture_interval = frame_interval(pacing, geometry.display);
+                    @synchronized (sc->capture_delegate) {
+                        if (sc->stream_generation == generation && sc->disp && sc->window == window_id) {
+                            keep_proxy_window_size(&geometry, sc->window_points);
+                            const struct screen_capture_window_geometry previous = sc->window_geometry;
+                            CGSize pixels = window_resolution_target(sc->resolution_mode, geometry.capture.size,
+                                                                     sc->window_native_scale);
+                            bool same_size = sc->stream_properties.width == (size_t) pixels.width &&
+                                             sc->stream_properties.height == (size_t) pixels.height;
+                            bool crop_changed = !CGRectEqualToRect(parent_in_capture(previous),
+                                                                   parent_in_capture(geometry));
+                            /* Equal-sized samples cannot identify a changed mapping. Restart that
+                             * transition so callbacks from the former filter cannot publish. */
+                            route_changed = geometry.display != previous.display ||
+                                geometry.backing_scale != previous.backing_scale ||
+                                CGRectIsEmpty(geometry.source_rect) != CGRectIsEmpty(previous.source_rect) ||
+                                (!sc->window_update_pending && same_size && crop_changed);
+                            if (!route_changed)
+                                update_window_configuration(sc, geometry, capture_interval, pixels);
+                        }
+                    }
                 }
-                if (windows)
-                    CFRelease(windows);
             } else if (!failed) {
                 NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:
                                                                      application_pid];
                 target_lost = ![running.bundleIdentifier isEqualToString:application];
             }
 
-            if (!failed && !target_lost) {
-                if (type == ScreenCaptureWindowStream &&
-                    !screen_capture_is_stage_manager_strip_size(live_bounds.size)) {
-                    @synchronized (sc->capture_delegate) {
-                        if (sc->capture_delegate.sc == sc && sc->disp && sc->stream_properties &&
-                            sc->window == window_id) {
-                            pthread_mutex_lock(&sc->mutex);
-                            CGSize old_points = sc->window_points;
-                            double native_scale = sc->window_native_scale > 0 ? sc->window_native_scale : 2.0;
-                            CGSize new_pixels = window_resolution_target(sc->resolution_mode, live_bounds.size,
-                                                                         native_scale);
-                            bool points_changed = fabs(live_bounds.size.width - old_points.width) > 1.0 ||
-                                                  fabs(live_bounds.size.height - old_points.height) > 1.0;
-                            bool pixels_changed = isfinite(new_pixels.width) && isfinite(new_pixels.height) &&
-                                                  new_pixels.width > 0 && new_pixels.height > 0 &&
-                                                  !CGSizeEqualToSize(sc->frame.size, new_pixels);
-                            if (points_changed)
-                                sc->window_points = live_bounds.size;
-                            if (pixels_changed)
-                                sc->frame.size = new_pixels;
-                            pthread_mutex_unlock(&sc->mutex);
-
-                            if (points_changed) {
-                                obs_data_t *settings = obs_source_get_settings(source);
-                                if (settings) {
-                                    obs_data_set_double(settings, "window_width_pt", live_bounds.size.width);
-                                    obs_data_set_double(settings, "window_height_pt", live_bounds.size.height);
-                                    obs_data_release(settings);
-                                }
-                            }
-                            bool want_cursor = !sc->hide_cursor;
-                            if (want_cursor && application_pid > 0) {
-                                NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
-                                if (front && front.processIdentifier != application_pid)
-                                    want_cursor = false;
-                            }
-                            bool cursor_changed = sc->stream_properties.showsCursor != want_cursor;
-                            if (cursor_changed)
-                                [sc->stream_properties setShowsCursor:want_cursor];
-
-                            bool source_rect_changed = false;
-                            if (!CGRectIsEmpty(sc->stream_properties.sourceRect)) {
-                                CGPoint center = CGPointMake(CGRectGetMidX(live_bounds), CGRectGetMidY(live_bounds));
-                                CGDirectDisplayID disp_id = CGMainDisplayID();
-                                uint32_t count = 0;
-                                if (CGGetDisplaysWithPoint(center, 1, &disp_id, &count) != kCGErrorSuccess || !count)
-                                    disp_id = CGMainDisplayID();
-                                CGRect disp_bounds = CGDisplayBounds(disp_id);
-                                CGRect local_rect = CGRectOffset(live_bounds, -disp_bounds.origin.x, -disp_bounds.origin.y);
-                                local_rect = CGRectIntersection(local_rect, CGRectMake(0, 0, disp_bounds.size.width, disp_bounds.size.height));
-                                if (local_rect.size.width >= 320.0 && local_rect.size.height >= 240.0) {
-                                    CGRect old_rect = sc->stream_properties.sourceRect;
-                                    if (fabs(local_rect.origin.x - old_rect.origin.x) > 0.5 ||
-                                        fabs(local_rect.origin.y - old_rect.origin.y) > 0.5 ||
-                                        fabs(local_rect.size.width - old_rect.size.width) > 0.5 ||
-                                        fabs(local_rect.size.height - old_rect.size.height) > 0.5) {
-                                        sc->stream_properties.sourceRect = local_rect;
-                                        source_rect_changed = true;
-                                    }
-                                }
-                            }
-                            if (pixels_changed) {
-                                [sc->stream_properties setWidth:(size_t) new_pixels.width];
-                                [sc->stream_properties setHeight:(size_t) new_pixels.height];
-                                MACCAP_LOG(LOG_INFO,
-                                           "Updated window resolution from live bounds: %.0fx%.0f pt at %.2fx -> %.0fx%.0f px",
-                                           live_bounds.size.width, live_bounds.size.height, native_scale,
-                                           new_pixels.width, new_pixels.height);
-                            }
-                            if (pixels_changed || cursor_changed || source_rect_changed) {
-                                [sc->disp updateConfiguration:sc->stream_properties
-                                            completionHandler:^(NSError *update_error) {
-                                                if (update_error)
-                                                    MACCAP_ERR("Failed to update stream configuration: %s",
-                                                               update_error.localizedDescription.UTF8String);
-                                            }];
-                            }
-                        }
-                    }
-                }
+            if (!failed && !target_lost && !route_changed) {
                 os_atomic_set_bool(&sc->reconnect_pending, false);
                 obs_source_release(source);
                 return;
@@ -740,10 +756,11 @@ API_AVAILABLE(macos(12.5)) static void schedule_capture_reconnect(struct screen_
                         @autoreleasepool {
                             bool reconfigured = false;
                             obs_enter_graphics();
-                            bool same_target = sc->capture_type == type &&
+                            bool same_target = sc->stream_generation == generation && sc->capture_type == type &&
                                 (type == ScreenCaptureWindowStream ? sc->window == window_id
                                                                   : [sc->application_id isEqualToString:application]);
                             if (same_target && (os_atomic_load_bool(&sc->capture_failed) || !sc->disp ||
+                                                route_changed ||
                                                 (target_lost && sc->target_application_pid == application_pid))) {
                                 if (!error && content) {
                                     destroy_screen_stream(sc);
@@ -778,46 +795,47 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_tick(void *data, float 
         schedule_capture_reconnect(sc);
     }
 
-    if (pthread_mutex_lock(&sc->mutex))
+    obs_enter_graphics();
+    if (!mac_iosurface_copy_ready(&sc->snapshot) || pthread_mutex_lock(&sc->mutex)) {
+        obs_leave_graphics();
         return;
+    }
+    struct screen_capture_window_geometry geometry = sc->current_window_geometry;
     IOSurfaceRef surface = sc->current;
     sc->current = NULL;
     pthread_mutex_unlock(&sc->mutex);
-    if (!surface)
-        return;
-
-    if (!obs_source_showing(sc->source)) {
+    if (!surface || !obs_source_showing(sc->source)) {
         mac_iosurface_release(surface);
+        obs_leave_graphics();
         return;
     }
 
-    obs_enter_graphics();
-    if (sc->frame_pacing == ScreenCaptureLegacyZeroCopy || gs_get_device_type() == GS_DEVICE_OPENGL) {
-        if (sc->tex && !gs_texture_rebind_iosurface(sc->tex, surface)) {
-            gs_texture_destroy(sc->tex);
-            sc->tex = NULL;
-        }
-        if (!sc->tex)
-            sc->tex = gs_texture_create_from_iosurface(surface);
-        if (sc->prev)
-            CFRelease(sc->prev);
-        sc->prev = sc->tex ? surface : NULL;
-        if (sc->prev) {
-            CFRetain(surface);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_USEC),
-                           dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                               IOSurfaceDecrementUseCount(surface);
-                               CFRelease(surface);
-                           });
-        } else {
+    uint64_t previous_copy = sc->snapshot.sequence;
+    if (sc->frame_pacing == ScreenCaptureLegacyZeroCopy) {
+        if (!mac_iosurface_copy_prepare(&sc->snapshot)) {
             mac_iosurface_release(surface);
+            obs_leave_graphics();
+            return;
         }
+        gs_texture_t *texture = gs_texture_create_from_iosurface(surface);
+        if (!texture) {
+            mac_iosurface_release(surface);
+            obs_leave_graphics();
+            return;
+        }
+        mac_iosurface_copy_retire(&sc->snapshot, sc->prev);
+        gs_texture_destroy(sc->tex);
+        sc->tex = texture;
+        sc->prev = surface;
     } else {
         sc->tex = mac_iosurface_copy_take(&sc->snapshot, surface);
     }
 
-    if (sc->tex && sc->capture_type == ScreenCaptureWindowStream)
+    if (sc->tex && sc->capture_type == ScreenCaptureWindowStream &&
+        (sc->frame_pacing == ScreenCaptureLegacyZeroCopy || sc->snapshot.sequence != previous_copy)) {
+        sc->rendered_window_geometry = geometry;
         update_window_output_size(sc);
+    }
     obs_leave_graphics();
 }
 
@@ -943,6 +961,9 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_update(void *data, obs_
         obs_data_set_string(settings, "window_bundle_id", "");
         obs_data_set_string(settings, "window_owner_name", "");
         obs_data_set_string(settings, "window_title", "");
+        obs_data_erase(settings, "window_width_pt");
+        obs_data_erase(settings, "window_height_pt");
+        sc->window_points = CGSizeZero;
     }
     sc->window = window_id;
     read_window_identity(sc, settings);
